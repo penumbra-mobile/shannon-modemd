@@ -18,8 +18,10 @@ import re
 import struct
 import subprocess
 import time
+import xml.etree.ElementTree as ET
 
 import dbus
+import dbus.lowlevel
 import dbus.mainloop.glib
 import dbus.service
 from gi.repository import GLib
@@ -39,6 +41,7 @@ IF_OM = "org.freedesktop.DBus.ObjectManager"
 IF_PROPS = "org.freedesktop.DBus.Properties"
 IF_MODEM = "org.freedesktop.ModemManager1.Modem"
 IF_3GPP = "org.freedesktop.ModemManager1.Modem.Modem3gpp"
+IF_PROFILE_MGR = "org.freedesktop.ModemManager1.Modem.Modem3gpp.ProfileManager"
 IF_VOICE = "org.freedesktop.ModemManager1.Modem.Voice"
 IF_CALL = "org.freedesktop.ModemManager1.Call"
 IF_MSG = "org.freedesktop.ModemManager1.Modem.Messaging"
@@ -102,6 +105,8 @@ DEFAULT_NV_PATH = "/var/lib/shannon-modemd/nv_data.bin"
 DEFAULT_EFS_ROOT = "/var/lib/shannon-modemd/efs_root"
 DEFAULT_NV_SIZE = 1 << 20
 NV_SECRET = b"Samsung_Android_RIL"
+SERVICE_PROVIDERS_XML = "/usr/share/mobile-broadband-provider-info/serviceproviders.xml"
+_CARRIER_APN_CACHE = {}
 
 PLMN_NAMES = {
     "22601": "Vodafone RO",
@@ -290,6 +295,84 @@ def parse_pdp_ip_config(pay):
             "dns6": [d for d in (_ip6(pay, 106 - 7), _ip6(pay, 122 - 7)) if d],
         }
     return {"format": "raw", "hex": pay.hex()}
+
+
+def parse_ef_imsi(data):
+    """Decode 3GPP TS 31.102 EF_IMSI (6F07) BCD bytes into IMSI string."""
+    if not data or len(data) < 3:
+        return ""
+    length = data[0]
+    if length < 1 or 1 + length > len(data):
+        return ""
+    raw = data[1:1 + length]
+    digits = []
+    # First byte: low nibble is parity, high nibble is first IMSI digit
+    hi = (raw[0] >> 4) & 0x0f
+    if hi <= 9:
+        digits.append(str(hi))
+    for b in raw[1:]:
+        lo = b & 0x0f
+        hi = (b >> 4) & 0x0f
+        if lo <= 9:
+            digits.append(str(lo))
+        if hi <= 9:
+            digits.append(str(hi))
+    imsi = "".join(digits)
+    return imsi if len(imsi) >= 5 else ""
+
+
+def lookup_carrier_apns(mcc_mnc):
+    """Look up (provider_name, apn_list) in mobile-broadband-provider-info XML."""
+    code = (mcc_mnc or "").strip()
+    if len(code) < 5:
+        return "", []
+    if code in _CARRIER_APN_CACHE:
+        return _CARRIER_APN_CACHE[code]
+    mcc = code[:3]
+    mnc = code[3:]
+    provider_name = ""
+    apns = []
+    try:
+        tree = ET.parse(SERVICE_PROVIDERS_XML)
+        root = tree.getroot()
+        for provider in root.findall("./country/provider"):
+            gsm = provider.find("gsm")
+            if gsm is None:
+                continue
+            matched = False
+            for net_id in gsm.findall("network-id"):
+                if net_id.attrib.get("mcc") == mcc and net_id.attrib.get("mnc") == mnc:
+                    matched = True
+                    break
+            if not matched:
+                continue
+            if not provider_name:
+                name_el = provider.find("name")
+                if name_el is not None and name_el.text:
+                    provider_name = name_el.text.strip()
+            for apn_el in gsm.findall("apn"):
+                val = (apn_el.attrib.get("value") or "").strip()
+                if not val:
+                    continue
+                if apn_el.attrib.get("usage", "").lower() in ("mms", "ims"):
+                    continue
+                name_el = apn_el.find("name")
+                user_el = apn_el.find("username")
+                pass_el = apn_el.find("password")
+                apns.append({
+                    "apn": val,
+                    "name": name_el.text.strip() if (name_el is not None and name_el.text) else val,
+                    "username": user_el.text.strip() if (user_el is not None and user_el.text) else "",
+                    "password": pass_el.text.strip() if (pass_el is not None and pass_el.text) else "",
+                    "ip-type": 1,
+                })
+            if apns:
+                break
+    except Exception as e:
+        log.warning("Could not parse %s: %s", SERVICE_PROVIDERS_XML, e)
+    res = (provider_name, apns)
+    _CARRIER_APN_CACHE[code] = res
+    return res
 
 
 def extract_pdp_ip(info):
@@ -743,6 +826,8 @@ class ShannonDaemon:
         self.pending_sms = []
         self.next_sms_id = 0
         self.smsc = ""
+        self.imsi = ""
+        self.user_profiles = []
         self.sms_tx_variant = None
         self._apdu_cb = None
         self._apdu_last = b""
@@ -774,8 +859,25 @@ class ShannonDaemon:
             ], signature="(su)"),
             "OwnNumbers": dbus.Array([], signature="s"),
             "Bearers": dbus.Array([], signature="o"),
+            "PrimaryPort": dbus.String(ipc_name),
+            "Plugin": dbus.String("Generic"),
+            "DeviceIdentifier": dbus.String(hashlib.sha1(device_path.encode("utf-8")).hexdigest()),
+            "PowerState": dbus.UInt32(3),
+            "CurrentCapabilities": dbus.UInt32(0x4c),
+            "SupportedCapabilities": dbus.Array([dbus.UInt32(0x4c)], signature="u"),
+            "SupportedModes": dbus.Array([
+                dbus.Struct((dbus.UInt32(0x1f), dbus.UInt32(0)), signature="uu"),
+            ], signature="(uu)"),
+            "SupportedIpFamilies": dbus.UInt32(7),
+            "MaxBearers": dbus.UInt32(4),
+            "MaxActiveBearers": dbus.UInt32(2),
+            "MaxActiveMultiplexedBearers": dbus.UInt32(0),
+            "StateFailedReason": dbus.UInt32(0),
         }
         self.simple_props = {}
+        self.profile_mgr_props = {
+            "IndexField": dbus.String("profile-id"),
+        }
         self.tgpp_props = {
             "Imei": dbus.String(""),
             "RegistrationState": dbus.UInt32(MM_MODEM_3GPP_REG_IDLE),
@@ -989,12 +1091,69 @@ class ShannonDaemon:
                     if not self.smsc:
                         self.smsc = smsc
                     log.info("SIM EF_SMSP SMSC loaded=True len=%d", len(smsc))
+                    if not self.imsi:
+                        ctx["step"] = "select_imsi"
+                        self._send_sim_apdu(b"\x00\xa4\x00\x0c\x02\x6f\x07", self._smsp_step)
+                        return
                     self._smsp_ctx = None
                     return
                 log.info("SIM EF_SMSP read ok len=%d but SMSC absent", len(data))
             else:
                 log.info("SIM EF_SMSP read_smsp sw=%04x", sw)
-            self._smsp_fallback_telecom()
+            if not ctx.get("tried_telecom"):
+                self._smsp_fallback_telecom()
+            elif not self.imsi:
+                if ctx.get("aid"):
+                    ctx["step"] = "select_usim_for_imsi"
+                    aid = ctx["aid"]
+                    self._send_sim_apdu(bytes([0x00, 0xa4, 0x04, 0x00, len(aid)]) + aid, self._smsp_step)
+                else:
+                    ctx["step"] = "select_usim_for_imsi"
+                    self._send_sim_apdu(b"\x00\xa4\x00\x0c\x02\x7f\x20", self._smsp_step)
+            else:
+                self._smsp_ctx = None
+        elif step == "select_usim_for_imsi":
+            if sw != 0x9000:
+                log.info("SIM EF_IMSI select_usim sw=%04x", sw)
+                self._smsp_ctx = None
+                return
+            ctx["step"] = "select_imsi"
+            self._send_sim_apdu(b"\x00\xa4\x00\x0c\x02\x6f\x07", self._smsp_step)
+        elif step == "select_imsi":
+            if sw != 0x9000:
+                log.info("SIM EF_IMSI select sw=%04x", sw)
+                self._smsp_ctx = None
+                return
+            ctx["step"] = "read_imsi"
+            self._send_sim_apdu(b"\x00\xb0\x00\x00\x09", self._smsp_step)
+        elif step == "read_imsi":
+            if sw == 0x9000 and data:
+                imsi = parse_ef_imsi(data)
+                if imsi:
+                    self.imsi = imsi
+                    mcc_mnc = imsi[:5]
+                    prov_name, _apns = lookup_carrier_apns(mcc_mnc)
+                    op_name = prov_name or PLMN_NAMES.get(mcc_mnc, "")
+                    self.sim_props["Imsi"] = dbus.String(imsi)
+                    self.sim_props["OperatorIdentifier"] = dbus.String(mcc_mnc)
+                    if op_name:
+                        self.sim_props["OperatorName"] = dbus.String(op_name)
+                    self.sim_obj.PropertiesChanged(
+                        IF_SIM,
+                        dbus.Dictionary({
+                            "Imsi": self.sim_props["Imsi"],
+                            "OperatorIdentifier": self.sim_props["OperatorIdentifier"],
+                            "OperatorName": self.sim_props["OperatorName"],
+                        }, signature="sv"),
+                        dbus.Array([], signature="s"),
+                    )
+                    log.info("SIM EF_IMSI loaded=True mcc_mnc=%s op=%s", mcc_mnc, op_name or "-")
+                    self.modem_obj.Updated()
+                else:
+                    log.info("SIM EF_IMSI empty/invalid len=%d", len(data))
+            else:
+                log.info("SIM EF_IMSI read sw=%04x", sw)
+            self._smsp_ctx = None
 
     def _mark_sim_active(self, source):
         if not self.sim_props["Active"]:
@@ -1786,18 +1945,70 @@ class ShannonDaemon:
                     self._handle_ipc_frame(ch, mseq, aseq, mcmd, scmd, ctype, body[7:ilen])
         return True
 
+    def _current_mcc_mnc(self):
+        return (str(self.sim_props.get("OperatorIdentifier", ""))
+                or str(self.tgpp_props.get("OperatorCode", "")))
+
+    def _default_apn(self):
+        _prov, apns = lookup_carrier_apns(self._current_mcc_mnc())
+        if apns:
+            return apns[0]["apn"]
+        return "live.vodafone.com"
+
+    def list_profiles(self):
+        out = []
+        _prov, apns = lookup_carrier_apns(self._current_mcc_mnc())
+        pid = 1
+        for a in apns:
+            d = {
+                "profile-id": dbus.Int32(pid),
+                "profile-name": dbus.String(a["name"]),
+                "apn": dbus.String(a["apn"]),
+                "ip-type": dbus.UInt32(a.get("ip-type", 1)),
+                "apn-type": dbus.UInt32(2),  # MM_BEARER_APN_TYPE_DEFAULT
+                "access-type-preference": dbus.UInt32(0),
+                "roaming-allowance": dbus.UInt32(1),
+            }
+            if a.get("username"):
+                d["user"] = dbus.String(a["username"])
+            if a.get("password"):
+                d["password"] = dbus.String(a["password"])
+            out.append(dbus.Dictionary(d, signature="sv"))
+            pid += 1
+        for u in self.user_profiles:
+            d = dict(u)
+            d["profile-id"] = dbus.Int32(pid)
+            out.append(dbus.Dictionary(d, signature="sv"))
+            pid += 1
+        return dbus.Array(out, signature="a{sv}")
+
+    def set_profile(self, requested):
+        entry = {str(k): v for k, v in requested.items() if str(k) != "profile-id"}
+        entry.setdefault("apn-type", dbus.UInt32(2))
+        entry.setdefault("ip-type", dbus.UInt32(1))
+        entry.setdefault("roaming-allowance", dbus.UInt32(1))
+        self.user_profiles.append(entry)
+        self.modem_obj.Updated()
+        out = dict(entry)
+        out["profile-id"] = dbus.Int32(len(self.user_profiles) + 100)
+        return dbus.Dictionary(out, signature="sv")
+
+    def delete_profile(self, props):
+        target_apn = str(props.get("apn", ""))
+        if target_apn:
+            self.user_profiles = [u for u in self.user_profiles if str(u.get("apn", "")) != target_apn]
+            self.modem_obj.Updated()
+
     def managed_objects(self):
         return dbus.Dictionary({
             dbus.ObjectPath(MODEM_PATH): dbus.Dictionary({
                 IF_MODEM: dbus.Dictionary(self.modem_props, signature="sv"),
                 IF_3GPP: dbus.Dictionary(self.tgpp_props, signature="sv"),
+                IF_PROFILE_MGR: dbus.Dictionary(self.profile_mgr_props, signature="sv"),
                 IF_VOICE: dbus.Dictionary(self.voice_props, signature="sv"),
                 IF_MSG: dbus.Dictionary(self.msg_props, signature="sv"),
                 IF_SIGNAL: dbus.Dictionary(self.sig_props, signature="sv"),
                 IF_SIMPLE: dbus.Dictionary(self.simple_props, signature="sv"),
-            }, signature="sa{sv}"),
-            dbus.ObjectPath(SIM_PATH): dbus.Dictionary({
-                IF_SIM: dbus.Dictionary(self.sim_props, signature="sv"),
             }, signature="sa{sv}"),
         }, signature="oa{sa{sv}}")
 
@@ -1821,6 +2032,7 @@ class ModemObj(dbus.service.Object):
         return {
             IF_MODEM: self.d.modem_props,
             IF_3GPP: self.d.tgpp_props,
+            IF_PROFILE_MGR: self.d.profile_mgr_props,
             IF_VOICE: self.d.voice_props,
             IF_MSG: self.d.msg_props,
             IF_SIGNAL: self.d.sig_props,
@@ -1861,14 +2073,16 @@ class ModemObj(dbus.service.Object):
 
     @dbus.service.method(IF_SIMPLE, in_signature="a{sv}", out_signature="o")
     def Connect(self, properties):
-        apn = str(properties.get("apn", "live.vodafone.com"))
+        apn = str(properties.get("apn", "")) or self.d._default_apn()
+        req = dict(properties)
+        req["apn"] = dbus.String(apn)
         obj = None
         for b in self.d.bearers.values():
             if b.apn == apn:
                 obj = b
                 break
         if obj is None:
-            obj = self.d.create_bearer(properties)
+            obj = self.d.create_bearer(req)
         else:
             if "allow-roaming" in properties:
                 obj.allow_roaming = bool(properties["allow-roaming"])
@@ -1966,6 +2180,52 @@ class ModemObj(dbus.service.Object):
     @dbus.service.method(IF_DBG, in_signature="u", out_signature="b")
     def SetRatMode(self, mode_select):
         return dbus.Boolean(self.d.set_rat_mode(int(mode_select)))
+
+    @dbus.service.method(IF_PROFILE_MGR, in_signature="", out_signature="aa{sv}")
+    def ProfileList(self):
+        return self.d.list_profiles()
+
+    @dbus.service.method(IF_PROFILE_MGR, in_signature="a{sv}", out_signature="a{sv}")
+    def ProfileSet(self, requested):
+        return self.d.set_profile(requested)
+
+    @dbus.service.method(IF_PROFILE_MGR, in_signature="a{sv}", out_signature="")
+    def ProfileDelete(self, properties):
+        self.d.delete_profile(properties)
+
+    @dbus.service.signal(IF_PROFILE_MGR, signature="")
+    def Updated(self):
+        pass
+
+    def _message_cb(self, connection, message):
+        if isinstance(message, dbus.lowlevel.MethodCallMessage) and message.get_interface() == IF_PROFILE_MGR:
+            member = message.get_member()
+            try:
+                args = message.get_args_list()
+                reply = dbus.lowlevel.MethodReturnMessage(message)
+                if member == "List":
+                    reply.append(self.d.list_profiles(), signature="aa{sv}")
+                elif member == "Set":
+                    reply.append(self.d.set_profile(args[0]), signature="a{sv}")
+                elif member == "Delete":
+                    self.d.delete_profile(args[0])
+                else:
+                    return super()._message_cb(connection, message)
+                connection.send_message(reply)
+            except Exception as e:
+                err = dbus.lowlevel.ErrorMessage(
+                    message, "org.freedesktop.DBus.Error.Failed", str(e)
+                )
+                connection.send_message(err)
+            return
+        return super()._message_cb(connection, message)
+
+
+# Expose colliding ProfileManager member names (List/Set/Delete) in Introspect()
+_pm_tbl = ModemObj._dbus_class_table[f"{ModemObj.__module__}.{ModemObj.__qualname__}"][IF_PROFILE_MGR]
+_pm_tbl["List"] = _pm_tbl.pop("ProfileList")
+_pm_tbl["Set"] = _pm_tbl.pop("ProfileSet")
+_pm_tbl["Delete"] = _pm_tbl.pop("ProfileDelete")
 
 
 class BearerObj(dbus.service.Object):
