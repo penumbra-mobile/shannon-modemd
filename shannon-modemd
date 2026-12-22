@@ -508,6 +508,39 @@ def _encode_smsc_addr(smsc):
     return bytes([1 + len(raw), ton]) + bytes(raw)
 
 
+def _tlv_find(data, tag):
+    i = 0
+    while data and i + 1 < len(data):
+        t, length = data[i], data[i + 1]
+        if i + 2 + length > len(data):
+            break
+        if t == tag:
+            return data[i + 2:i + 2 + length]
+        i += 2 + length
+    return None
+
+
+def parse_ef_smsp(rec):
+    """Parse 3GPP TS 31.102 s4.2.23 EF_SMSP record for TS-SCA (SMSC) address."""
+    y = len(rec) - 28
+    if y < 0:
+        return ""
+    # Parameter indicators bit 2 (0x02) == 0 means TS-Service Centre Address is present
+    if (rec[y] & 0x02) != 0:
+        return ""
+    sca = rec[y + 13:y + 25]
+    if len(sca) < 2:
+        return ""
+    sca_len = sca[0]
+    if sca_len < 2 or sca_len > 11 or 1 + sca_len > len(sca):
+        return ""
+    ton = sca[1]
+    digits = _bcd_swap(sca[2:1 + sca_len])
+    if not digits:
+        return ""
+    return ("+" + digits) if ton == 0x91 else digits
+
+
 def encode_sms_submit(number, text, smsc=""):
     """Encode a 3GPP TS 23.040 SMS-SUBMIT TPDU (prefixed with SCA len byte)."""
     sca = _encode_smsc_addr(smsc)
@@ -669,6 +702,11 @@ class ShannonDaemon:
         self.pending_sms = []
         self.next_sms_id = 0
         self.smsc = ""
+        self.sms_tx_variant = None
+        self._apdu_cb = None
+        self._apdu_last = b""
+        self._apdu_followup = False
+        self._smsp_ctx = None
 
         ipc_name = os.path.basename(self.ipc_dev)
         device_path = os.path.dirname(self.rproc_state) if self.rproc_state else self.ipc_dev
@@ -778,7 +816,7 @@ class ShannonDaemon:
 
     def _startup_queries(self):
         self.send_raw_ipc(0x0a, 0x01, 0x02, b"")  # MISC_ME_VERSION
-        self.send_raw_ipc(0x05, 0x06, 0x02, b"\x00\x07\x00\xa4\x00\x0c\x02\x3f\x00\x00")  # SELECT MF (SIM presence)
+        self._start_smsp_read()  # SELECT MF (SIM presence) + EF_SMSP (SMSC)
         self.send_raw_ipc(0x08, 0x03, 0x02, b"")  # NET_SERVING_NETWORK
         self.send_raw_ipc(0x08, 0x05, 0x02, b"")  # NET_REGIST
         if self.profile == "s5123":
@@ -788,6 +826,132 @@ class ShannonDaemon:
         self.send_raw_ipc(0x02, 0x05, 0x02, b"")  # CALL_STATUS
         self.send_raw_ipc(0x02, 0x06, 0x02, b"")  # CALL_LIST
         return False
+
+    def _send_sim_apdu(self, apdu, cb):
+        self._apdu_last = bytes(apdu)
+        self._apdu_followup = False
+        self._apdu_cb = cb
+        self.send_raw_ipc(0x05, 0x06, 0x02, bytes([0x00, len(apdu)]) + bytes(apdu))
+
+    def _on_sim_apdu_reply(self, pay):
+        if len(pay) >= 2 and pay[-2:] == b"\x90\x00":
+            self._mark_sim_active("05/06 SW=9000")
+        cb = self._apdu_cb
+        if cb is None:
+            if not (len(pay) >= 2 and pay[-2:] == b"\x90\x00"):
+                log.info("SIM 05/06 reply len=%d sw=%s", len(pay), pay[-2:].hex() if len(pay) >= 2 else "")
+            return
+        if len(pay) < 4:
+            self._apdu_cb = None
+            cb(b"", 0)
+            return
+        body = pay[2:]
+        data, sw = body[:-2], (body[-2] << 8) | body[-1]
+        cla = self._apdu_last[0] & 0x03 if self._apdu_last else 0
+        if not self._apdu_followup and (sw >> 8) == 0x61:
+            self._apdu_followup = True
+            ap = bytes([cla, 0xc0, 0x00, 0x00, sw & 0xff])
+            self.send_raw_ipc(0x05, 0x06, 0x02, bytes([0x00, len(ap)]) + ap)
+            return
+        if not self._apdu_followup and (sw >> 8) == 0x6c and len(self._apdu_last) >= 4:
+            self._apdu_followup = True
+            ap = self._apdu_last[:4] + bytes([sw & 0xff])
+            self.send_raw_ipc(0x05, 0x06, 0x02, bytes([0x00, len(ap)]) + ap)
+            return
+        self._apdu_cb = None
+        cb(data, sw)
+
+    def _start_smsp_read(self):
+        self._smsp_ctx = {"step": "select_mf", "dir_rec": 1, "tried_telecom": False, "aid": None}
+        self._send_sim_apdu(b"\x00\xa4\x00\x0c\x02\x3f\x00", self._smsp_step)
+
+    def _smsp_fallback_telecom(self):
+        ctx = self._smsp_ctx
+        if ctx is None or ctx["tried_telecom"]:
+            log.info("SIM EF_SMSP SMSC loaded=False")
+            self._smsp_ctx = None
+            return
+        ctx["tried_telecom"] = True
+        ctx["step"] = "telecom_mf"
+        self._send_sim_apdu(b"\x00\xa4\x00\x0c\x02\x3f\x00", self._smsp_step)
+
+    def _smsp_step(self, data, sw):
+        ctx = self._smsp_ctx
+        if ctx is None:
+            return
+        step = ctx["step"]
+        if step == "select_mf":
+            if sw != 0x9000:
+                log.info("SIM EF_SMSP select_mf sw=%04x", sw)
+                self._smsp_ctx = None
+                return
+            ctx["step"] = "select_dir"
+            self._send_sim_apdu(b"\x00\xa4\x00\x0c\x02\x2f\x00", self._smsp_step)
+        elif step == "select_dir":
+            if sw != 0x9000:
+                log.info("SIM EF_SMSP select_dir sw=%04x", sw)
+                self._smsp_fallback_telecom()
+                return
+            ctx["step"] = "read_dir"
+            self._send_sim_apdu(bytes([0x00, 0xb2, ctx["dir_rec"], 0x04, 0x00]), self._smsp_step)
+        elif step == "read_dir":
+            if sw == 0x9000 and data:
+                tmpl = _tlv_find(data, 0x61)
+                aid = _tlv_find(tmpl, 0x4f) if tmpl else None
+                if aid and aid[:7] == bytes.fromhex("a0000000871002"):
+                    ctx["aid"] = aid
+                    ctx["step"] = "select_usim"
+                    self._send_sim_apdu(bytes([0x00, 0xa4, 0x04, 0x00, len(aid)]) + aid, self._smsp_step)
+                    return
+            if ctx["dir_rec"] < 4 and sw in (0x9000, 0x6a83):
+                if sw == 0x6a83:
+                    self._smsp_fallback_telecom()
+                    return
+                ctx["dir_rec"] += 1
+                self._send_sim_apdu(bytes([0x00, 0xb2, ctx["dir_rec"], 0x04, 0x00]), self._smsp_step)
+            else:
+                self._smsp_fallback_telecom()
+        elif step == "select_usim":
+            if sw != 0x9000:
+                log.info("SIM EF_SMSP select_usim sw=%04x", sw)
+                self._smsp_fallback_telecom()
+                return
+            ctx["step"] = "select_smsp"
+            self._send_sim_apdu(b"\x00\xa4\x00\x0c\x02\x6f\x42", self._smsp_step)
+        elif step == "telecom_mf":
+            if sw != 0x9000:
+                log.info("SIM EF_SMSP telecom_mf sw=%04x", sw)
+                self._smsp_ctx = None
+                return
+            ctx["step"] = "select_telecom"
+            self._send_sim_apdu(b"\x00\xa4\x00\x0c\x02\x7f\x10", self._smsp_step)
+        elif step == "select_telecom":
+            if sw != 0x9000:
+                log.info("SIM EF_SMSP select_telecom sw=%04x", sw)
+                self._smsp_ctx = None
+                return
+            ctx["step"] = "select_smsp"
+            self._send_sim_apdu(b"\x00\xa4\x00\x0c\x02\x6f\x42", self._smsp_step)
+        elif step == "select_smsp":
+            if sw != 0x9000:
+                log.info("SIM EF_SMSP select_smsp sw=%04x", sw)
+                self._smsp_fallback_telecom()
+                return
+            ctx["step"] = "read_smsp"
+            self._send_sim_apdu(b"\x00\xb2\x01\x04\x00", self._smsp_step)
+        elif step == "read_smsp":
+            if sw == 0x9000 and data:
+                smsc = parse_ef_smsp(data)
+                if smsc:
+                    if not self.smsc:
+                        self.smsc = smsc
+                    log.info("SIM EF_SMSP SMSC loaded=True len=%d", len(smsc))
+                    self._smsp_ctx = None
+                    return
+                log.info("SIM EF_SMSP read ok len=%d but SMSC absent", len(data))
+            else:
+                log.info("SIM EF_SMSP read_smsp sw=%04x", sw)
+            self._smsp_fallback_telecom()
 
     def _mark_sim_active(self, source):
         if not self.sim_props["Active"]:
@@ -856,6 +1020,15 @@ class ShannonDaemon:
         self.modem_obj.Added(dbus.ObjectPath(path), dbus.Boolean(received))
         return path
 
+    def _send_next_sms_candidate(self, obj):
+        if obj._cand_idx >= len(obj._candidates):
+            return False
+        variant, pay = obj._candidates[obj._cand_idx]
+        obj._cand_idx += 1
+        obj._sent_variant = variant
+        self.send_raw_ipc(0x04, 0x01, 0x01, pay)  # IPC_SMS_SEND_MSG (EXEC)
+        return True
+
     def _mark_pending_sms_sent(self):
         if not self.pending_sms:
             return
@@ -890,8 +1063,13 @@ class ShannonDaemon:
             frame = ipc_hdr + bytes(payload)
         try:
             w = os.write(self.fd_ipc, frame)
-            log.info("IPC TX seq=%02x cmd=%02x/%02x type=%02x len=%d wrote=%d hex=%s",
-                     mseq, main, sub, ctype, len(payload), w, bytes(payload[:48]).hex())
+            if main == 0x04 and sub == 0x01:
+                log.info("IPC TX seq=%02x cmd=%02x/%02x type=%02x len=%d wrote=%d header=%s pdu_len=%d smsc_set=%s",
+                         mseq, main, sub, ctype, len(payload), w,
+                         bytes(payload[:4]).hex(), max(0, len(payload) - 4), bool(self.smsc))
+            else:
+                log.info("IPC TX seq=%02x cmd=%02x/%02x type=%02x len=%d wrote=%d hex=%s",
+                         mseq, main, sub, ctype, len(payload), w, bytes(payload[:48]).hex())
             return w == len(frame)
         except Exception as e:
             log.error("IPC TX failed: %s", e)
@@ -1091,10 +1269,7 @@ class ShannonDaemon:
             self._mark_sim_active(f"cmd={mcmd:02x}/{scmd:02x}")
 
         elif mcmd == 0x05 and scmd == 0x06:  # SEC_GSIM_ACCESS APDU reply
-            if len(pay) >= 2 and pay[-2:] == b"\x90\x00":
-                self._mark_sim_active("05/06 SW=9000")
-            else:
-                log.info("SIM 05/06 reply len=%d sw=%s", len(pay), pay[-2:].hex() if len(pay) >= 2 else "")
+            self._on_sim_apdu_reply(pay)
 
         elif mcmd == 0x02:  # CALL_* (incoming / status / list)
             if pay and pay[:1] == b"{":
@@ -1156,7 +1331,7 @@ class ShannonDaemon:
                     )
                 else:
                     log.warning("SMS 04/02 decoded=False len=%d head=%s", len(pay), pay[:6].hex())
-                tpid = pay[0] if pay else 0
+                tpid = pay[4] if len(pay) >= 6 else (pay[0] if pay else 0)
                 self.send_raw_ipc(0x04, 0x04, 0x01, bytes([0x01, 0x00, 0x00, tpid, 0x00]))  # IPC_SMS_DELIVER_REPORT (EXEC)
             elif scmd == 0x01:  # IPC_SMS_SEND_MSG reply
                 self._mark_pending_sms_sent()
@@ -1275,8 +1450,20 @@ class ShannonDaemon:
                 self.gprs_log.append(line)
                 if len(self.gprs_log) > 30:
                     self.gprs_log = self.gprs_log[-30:]
-            elif orig_m == 0x04 and orig_s == 0x01 and code == 0x8000:
-                self._mark_pending_sms_sent()
+            elif orig_m == 0x04 and orig_s == 0x01 and self.pending_sms:
+                obj = self.pending_sms[0]
+                if code == 0x8000:
+                    self.sms_tx_variant = obj._sent_variant
+                    log.info("SMS 04/01 ACCEPTED variant=%d", obj._sent_variant)
+                    self._mark_pending_sms_sent()
+                elif code in (0x0004, 0x8001) and obj._cand_idx < len(obj._candidates):
+                    log.info("SMS 04/01 variant=%d rejected code=0x%04x; trying next", obj._sent_variant, code)
+                    self._send_next_sms_candidate(obj)
+                else:
+                    log.warning("SMS 04/01 FAILED variant=%d code=0x%04x", obj._sent_variant, code)
+                    self.pending_sms.pop(0)
+                    if obj.path in self.sms_msgs:
+                        obj.set_state(MM_SMS_STATE_UNKNOWN)
 
         elif mcmd == 0x0d or mcmd == 0x0a or aseq != 0:
             asc = "".join(chr(b) if 32 <= b < 127 else "." for b in pay[:160])
@@ -1562,6 +1749,10 @@ class SmsObj(dbus.service.Object):
             "Timestamp": dbus.String(timestamp),
         }
 
+        self._candidates = []
+        self._cand_idx = 0
+        self._sent_variant = None
+
     def set_state(self, state):
         self.props["State"] = dbus.UInt32(state)
         self.PropertiesChanged(
@@ -1572,10 +1763,27 @@ class SmsObj(dbus.service.Object):
 
     @dbus.service.method(IF_SMS, in_signature="", out_signature="")
     def Send(self):
-        tpdu = encode_sms_submit(str(self.props["Number"]), str(self.props["Text"]), smsc=self.d.smsc)
-        pay = bytes([0x01, 0x02, 0x00, len(tpdu)]) + tpdu
+        smsc = self.d.smsc
+        if smsc and not str(self.props["SMSC"]):
+            self.props["SMSC"] = dbus.String(smsc)
+        tpdu_with_sca = encode_sms_submit(str(self.props["Number"]), str(self.props["Text"]), smsc=smsc)
+        sca_len = tpdu_with_sca[0]
+        tpdu_no_sca = tpdu_with_sca[1 + sca_len:]
+        mr = self.d.mseq & 0xff
+        all_cands = [
+            (0, bytes([0x00, 0x00, mr, len(tpdu_with_sca)]) + tpdu_with_sca),
+            (1, bytes([0x00, 0x00, mr, len(tpdu_no_sca)]) + tpdu_no_sca),
+            (2, bytes([0x02, 0x01, 0x00, len(tpdu_with_sca)]) + tpdu_with_sca),
+            (3, bytes([0x01, 0x02, 0x00, len(tpdu_with_sca)]) + tpdu_with_sca),
+        ]
+        if self.d.sms_tx_variant is not None:
+            w = self.d.sms_tx_variant
+            all_cands.sort(key=lambda item: 0 if item[0] == w else 1)
+        self._candidates = all_cands
+        self._cand_idx = 0
+        self._sent_variant = None
         self.d.pending_sms.append(self)
-        self.d.send_raw_ipc(0x04, 0x01, 0x01, pay)  # IPC_SMS_SEND_MSG (EXEC, 4-byte hdr)
+        self.d._send_next_sms_candidate(self)
         self.set_state(MM_SMS_STATE_SENDING)
 
     @dbus.service.method(IF_PROPS, in_signature="ss", out_signature="v")
