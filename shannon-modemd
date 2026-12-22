@@ -676,8 +676,17 @@ class ShannonDaemon:
             self.modem_props["AccessTechnologies"] = dbus.UInt32(act_val)
             changed_modem["AccessTechnologies"] = self.modem_props["AccessTechnologies"]
 
-        if dom in ("cs", "ps", "3gpp") and reg_state is not None:
+        if dom == "csps" and reg_state is not None:
+            self.reg_domains["cs"] = reg_state
+            self.reg_domains["ps"] = reg_state
+            dom_list = True
+        elif dom in ("cs", "ps", "3gpp") and reg_state is not None:
             self.reg_domains[dom] = reg_state
+            dom_list = True
+        else:
+            dom_list = False
+
+        if dom_list:
             # Prefer home/roaming if any reported domain (CS, PS, or 3GPP serving net)
             # is registered so an unregistered sibling domain does not hide registration.
             states = [v for v in self.reg_domains.values() if v is not None]
