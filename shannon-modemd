@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""Minimal Shannon S5153AP daemon exposing org.freedesktop.ModemManager1 on D-Bus.
+"""Userspace Shannon modem daemon exposing org.freedesktop.ModemManager1 on D-Bus.
 
-Talks to the mainline exynos_shannon WWAN driver over /dev/wwan0at0 (IPC 0xeb)
-and /dev/wwan0mipc0 (RFS 0xf5), using a private copy of nv_data.bin.
+Supports multiple Samsung Exynos / Shannon generations:
+  - s5153ap (Galaxy S24 / Exynos 2400): mainline wwan_core SIPC5 (/dev/wwan0at0,
+    /dev/wwan0mipc0) with JSON-encoded IPC 4.1 responses on NET/DISP/GPRS GETs.
+  - s5123 (Galaxy S21 / Exynos 2100): raw IPC 4.1 (/dev/umts_ipc0/1, /dev/umts_rfs0)
+    or mainline SIPC5 wwan_core with binary IPC 4.1 payloads and explicit radio-on.
 """
+import argparse
+import glob
 import hashlib
 import ipaddress
 import json
 import logging
 import os
+import re
 import struct
-import sys
 import time
 
 import dbus
@@ -39,12 +44,9 @@ IF_SIGNAL = "org.freedesktop.ModemManager1.Modem.Signal"
 IF_SIM = "org.freedesktop.ModemManager1.Sim"
 IF_DBG = "org.exynos.ShannonDebug"
 
-RFS_DEV = "/dev/wwan0mipc0"
-IPC_DEV = "/dev/wwan0at0"
-RPROC_STATE = "/sys/class/remoteproc/remoteproc1/state"
-NV_PATH = "/var/lib/shannon-modemd/nv_data.bin"
-EFS_ROOT = "/var/lib/shannon-modemd/efs_root"
-NV_SIZE = 1 << 20
+DEFAULT_NV_PATH = "/var/lib/shannon-modemd/nv_data.bin"
+DEFAULT_EFS_ROOT = "/var/lib/shannon-modemd/efs_root"
+DEFAULT_NV_SIZE = 1 << 20
 NV_SECRET = b"Samsung_Android_RIL"
 
 PLMN_NAMES = {
@@ -69,6 +71,79 @@ MM_ACT_UMTS = 1 << 4
 MM_ACT_LTE = 1 << 14
 MM_ACT_5GNR = 1 << 15
 
+# Binary NET_REGIST / NET_SERVING_NETWORK constants (S5123 / libsamsung-ipc)
+NET_DOMAIN_CS = 0x02
+NET_DOMAIN_PS = 0x03
+NET_REG_NONE = 0x01
+NET_REG_HOME = 0x02
+NET_REG_SEARCHING = 0x03
+NET_REG_EMERGENCY = 0x04
+NET_REG_UNKNOWN = 0x05
+NET_REG_ROAMING = 0x06
+DISP_BARS_OFF = 10
+DISP_BARS_MAX = 4
+
+# Shannon IPC 4.1 PDP/GPRS binary layouts (reference: PhialsBasement/s21-modem ril4.py)
+PDP_DEFINE_LEN = 142
+PDP_SET_LEN = 241
+PDP_PDPTYPE_OFF = 126
+PDP_DEACTIVATE = 0
+PDP_ACTIVATE = 1
+APN_TYPE_INTERNET = 2
+
+
+def _read_dt_str(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read().replace(b"\x00", b" ").decode("utf-8", "ignore").strip()
+    except OSError:
+        return ""
+
+
+def detect_profile():
+    compat = _read_dt_str("/proc/device-tree/compatible").lower()
+    if "exynos2100" in compat or "s5e9840" in compat or "p3s" in compat or "o1s" in compat or "t2s" in compat:
+        return "s5123"
+    if "exynos2400" in compat or "s5e9945" in compat or "e1s" in compat or "e2s" in compat or "e3s" in compat:
+        return "s5153ap"
+    return "s5153ap"
+
+
+def detect_model(profile):
+    dt_model = _read_dt_str("/proc/device-tree/model")
+    if profile == "s5123":
+        return f"{dt_model} Shannon S5123".strip() if dt_model else "Exynos 2100 Shannon S5123"
+    return f"{dt_model} Shannon S5153AP".strip() if dt_model else "Exynos 2400 Shannon S5153AP"
+
+
+def detect_ipc_dev():
+    for path in ("/dev/wwan0at0", "/dev/umts_ipc0", "/dev/umts_ipc1"):
+        if os.path.exists(path):
+            return path
+    return "/dev/wwan0at0"
+
+
+def detect_rfs_dev():
+    for path in ("/dev/wwan0mipc0", "/dev/umts_rfs0"):
+        if os.path.exists(path):
+            return path
+    return "/dev/wwan0mipc0"
+
+
+def detect_framing(ipc_dev):
+    if os.path.basename(ipc_dev).startswith("umts_ipc"):
+        return "raw"
+    return "sipc5"
+
+
+def detect_rproc():
+    for d in sorted(glob.glob("/sys/class/remoteproc/remoteproc*")):
+        name = _read_dt_str(os.path.join(d, "name")).lower()
+        if "modem" in name or name == "cp" or name.endswith("_cp"):
+            return os.path.join(d, "state")
+    fallback = "/sys/class/remoteproc/remoteproc1/state"
+    return fallback if os.path.exists(fallback) else ""
+
 
 def rsrp_to_pct(mag):
     if mag is None or mag <= 0 or mag > 200:
@@ -81,15 +156,34 @@ def rsrp_to_pct(mag):
     return int((dbm + 120) * 100 / 50)
 
 
-# Shannon IPC 4.1 PDP/GPRS binary layouts (reference: PhialsBasement/s21-modem ril4.py)
-PDP_DEFINE_LEN = 142
-PDP_SET_LEN = 241
-PDP_PDPTYPE_OFF = 126
-PDP_DEACTIVATE = 0
-PDP_ACTIVATE = 1
+def binary_rat_to_mm(rat):
+    if rat in (0x01, 0x02, 0x03):  # GSM/GPRS/EGPRS
+        return MM_ACT_GPRS if rat != 0x03 else MM_ACT_EDGE
+    if rat in (0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b):  # UMTS/HSPA family
+        return MM_ACT_UMTS
+    if rat in (0x0d, 0x0e, 0x21):  # LTE
+        return MM_ACT_LTE
+    if rat in (0x28, 0x29):  # NR5G
+        return MM_ACT_5GNR
+    return MM_ACT_UNKNOWN
 
 
-def build_pdp_define(cid, apn, apn_type=1, pdp_type=3):
+def text_act_to_mm(act):
+    act = (act or "").lower().strip()
+    if "nr" in act:
+        return MM_ACT_5GNR
+    if "lte" in act:
+        return MM_ACT_LTE
+    if "umts" in act or "hspa" in act or "wcdma" in act:
+        return MM_ACT_UMTS
+    if "edge" in act or "egprs" in act:
+        return MM_ACT_EDGE
+    if "gprs" in act or "gsm" in act:
+        return MM_ACT_GPRS
+    return MM_ACT_UNKNOWN
+
+
+def build_pdp_define(cid, apn, apn_type=APN_TYPE_INTERNET, pdp_type=3):
     p = bytearray(PDP_DEFINE_LEN)
     p[0] = 0x01
     p[1] = cid & 0xff
@@ -125,7 +219,7 @@ def parse_pdp_ip_config(pay):
             return {"format": "json", "raw": j}
         except Exception:
             pass
-    # Binary offsets in s21-modem ril4.py are relative to IPC4.1 frame start (header is 7 bytes).
+    # Binary offsets in s21-modem ril4.py are relative to IPC 4.1 frame start (header is 7 bytes).
     # payload = frame[7:], so subtract 7 from frame offsets.
     if len(pay) >= 131:
         return {
@@ -141,22 +235,36 @@ def parse_pdp_ip_config(pay):
     return {"format": "raw", "hex": pay.hex()}
 
 
+def parse_me_version(pay):
+    """Parse 0x0a/0x01 MISC_ME_VERSION ASCII runs when non-zero."""
+    runs = [m.decode("ascii") for m in re.findall(rb"[\x20-\x7e]{4,}", pay or b"")]
+    if not runs:
+        return None
+    return {
+        "revision": runs[0],
+        "hardware": next((r for r in runs if r.startswith("REV")), ""),
+        "model": next((r for r in runs if r.startswith("SM-")), ""),
+        "chipset": runs[-1],
+    }
+
+
 class NvStore:
-    def __init__(self, path):
+    def __init__(self, path, nv_size=DEFAULT_NV_SIZE):
         self.path = path
-        self.available = os.path.isfile(path) and os.path.getsize(path) == NV_SIZE
-        if not self.available:
-            log.warning("NV copy %s missing or wrong size", path)
+        self.nv_size = nv_size
+        self.available = bool(path) and os.path.isfile(path) and os.path.getsize(path) == nv_size
+        if path and not self.available:
+            log.warning("NV copy %s missing or wrong size (expected %d bytes)", path, nv_size)
 
     def read(self, off, length):
-        if not self.available or off < 0 or length < 0 or off + length > NV_SIZE:
+        if not self.available or off < 0 or length < 0 or off + length > self.nv_size:
             return None
         with open(self.path, "rb") as f:
             f.seek(off)
             return f.read(length)
 
     def write(self, off, data):
-        if not self.available or off < 0 or off + len(data) > NV_SIZE:
+        if not self.available or off < 0 or off + len(data) > self.nv_size:
             return False
         with open(self.path, "r+b") as f:
             f.seek(off)
@@ -256,10 +364,18 @@ class FileService:
 
 
 class ShannonDaemon:
-    def __init__(self, bus):
+    def __init__(self, bus, cfg):
         self.bus = bus
-        self.nv = NvStore(NV_PATH)
-        self.files = FileService(EFS_ROOT)
+        self.cfg = cfg
+        self.profile = cfg.profile
+        self.ipc_dev = cfg.ipc_dev
+        self.rfs_dev = cfg.rfs_dev
+        self.framing = cfg.framing
+        self.rproc_state = cfg.rproc
+        self.radio_on = cfg.radio_on
+
+        self.nv = NvStore(cfg.nv_path, cfg.nv_size)
+        self.files = FileService(cfg.efs_root)
         self.fd_ipc = None
         self.fd_rfs = None
         self.ipc_buf = bytearray()
@@ -271,14 +387,20 @@ class ShannonDaemon:
         self.last_pdp_info = {}
         self.rfs_rx_bytes = 0
         self.rfs_cmd_count = 0
+        self.reg_domains = {"cs": None, "ps": None, "3gpp": None}
+
+        ipc_name = os.path.basename(self.ipc_dev)
+        device_path = os.path.dirname(self.rproc_state) if self.rproc_state else self.ipc_dev
+        driver_name = "exynos_shannon" if self.framing == "sipc5" else "cpif"
+        rev_default = "S5153AP" if self.profile == "s5153ap" else "S5123"
 
         self.modem_props = {
             "Manufacturer": dbus.String("Samsung"),
-            "Model": dbus.String("Exynos 2400 Shannon S5153AP"),
-            "Revision": dbus.String("S5153AP EVT1.2"),
+            "Model": dbus.String(cfg.model),
+            "Revision": dbus.String(rev_default),
             "EquipmentIdentifier": dbus.String(""),
-            "Device": dbus.String("/sys/class/remoteproc/remoteproc1"),
-            "Drivers": dbus.Array([dbus.String("exynos_shannon")], signature="s"),
+            "Device": dbus.String(device_path),
+            "Drivers": dbus.Array([dbus.String(driver_name)], signature="s"),
             "State": dbus.Int32(MM_MODEM_STATE_ENABLED),
             "SignalQuality": dbus.Struct((dbus.UInt32(0), dbus.Boolean(False)), signature="ub"),
             "AccessTechnologies": dbus.UInt32(MM_ACT_UNKNOWN),
@@ -286,8 +408,9 @@ class ShannonDaemon:
             "UnlockRequired": dbus.UInt32(MM_MODEM_LOCK_NONE),
             "Sim": dbus.ObjectPath("/"),
             "Ports": dbus.Array([
-                dbus.Struct((dbus.String("wwan0at0"), dbus.UInt32(3)), signature="su"),
-                dbus.Struct((dbus.String("wwan0"), dbus.UInt32(2)), signature="su"),
+                dbus.Struct((dbus.String(ipc_name), dbus.UInt32(3)), signature="su"),
+                dbus.Struct((dbus.String("wwan0" if self.framing == "sipc5" else "rmnet0"),
+                             dbus.UInt32(2)), signature="su"),
             ], signature="(su)"),
             "OwnNumbers": dbus.Array([], signature="s"),
         }
@@ -320,39 +443,66 @@ class ShannonDaemon:
         self.modem_obj = ModemObj(bus, self)
         self.sim_obj = SimObj(bus, self)
 
+        log.info("Config: profile=%s framing=%s ipc=%s rfs=%s rproc=%s radio_on=%s",
+                 self.profile, self.framing, self.ipc_dev, self.rfs_dev or "disabled",
+                 self.rproc_state or "disabled", self.radio_on)
         self._ensure_cp_started()
         self._open_ports()
 
     def _ensure_cp_started(self):
-        try:
-            with open(RPROC_STATE, "r") as f:
-                st = f.read().strip()
-            if st == "offline":
-                log.info("Starting remoteproc1...")
-                with open(RPROC_STATE, "w") as f:
-                    f.write("start\n")
-        except Exception as e:
-            log.warning("Could not check/start remoteproc1: %s", e)
+        if self.rproc_state:
+            try:
+                with open(self.rproc_state, "r") as f:
+                    st = f.read().strip()
+                if st == "offline":
+                    log.info("Starting %s...", self.rproc_state)
+                    with open(self.rproc_state, "w") as f:
+                        f.write("start\n")
+            except Exception as e:
+                log.warning("Could not check/start %s: %s", self.rproc_state, e)
 
         for _ in range(50):
-            if os.path.exists(IPC_DEV) and os.path.exists(RFS_DEV):
+            ipc_ok = os.path.exists(self.ipc_dev)
+            rfs_ok = (not self.rfs_dev) or os.path.exists(self.rfs_dev)
+            if ipc_ok and rfs_ok:
                 time.sleep(1.5)
                 return
             time.sleep(0.1)
-        log.error("Timed out waiting for %s / %s", IPC_DEV, RFS_DEV)
+        log.error("Timed out waiting for %s / %s", self.ipc_dev, self.rfs_dev or "(no rfs)")
 
     def _open_ports(self):
-        self.fd_ipc = os.open(IPC_DEV, os.O_RDWR | os.O_NONBLOCK)
-        self.fd_rfs = os.open(RFS_DEV, os.O_RDWR | os.O_NONBLOCK)
+        self.fd_ipc = os.open(self.ipc_dev, os.O_RDWR | os.O_NONBLOCK)
         GLib.io_add_watch(self.fd_ipc, GLib.IO_IN, self._on_ipc_in)
-        GLib.io_add_watch(self.fd_rfs, GLib.IO_IN, self._on_rfs_in)
-        GLib.timeout_add(500, self._startup_queries)
-        log.info("Opened %s and %s (INIT_END sent)", IPC_DEV, RFS_DEV)
+        if self.rfs_dev:
+            self.fd_rfs = os.open(self.rfs_dev, os.O_RDWR | os.O_NONBLOCK)
+            GLib.io_add_watch(self.fd_rfs, GLib.IO_IN, self._on_rfs_in)
+        GLib.timeout_add(500, self._startup_sequence)
+        log.info("Opened %s and %s", self.ipc_dev, self.rfs_dev or "(no rfs)")
+
+    def _startup_sequence(self):
+        if self.radio_on:
+            # S5123 / Exynos 2100 explicit bring-up (reference: s21-modem ril4.py)
+            steps = [
+                (0x01, 0x09, 0x03, b"\x01"),      # PWR_ENABLE_MODEM
+                (0x05, 0x0d, 0x03, b"\x01"),      # SEC_SIM_POWER on
+                (0x01, 0x07, 0x01, b"\x01\x00"),  # PWR_PHONE_STATE 1
+                (0x01, 0x07, 0x01, b"\x02\x02"),  # PWR_PHONE_STATE 2: radio ON
+            ]
+            for idx, (m, s, t, p) in enumerate(steps):
+                GLib.timeout_add(idx * 400, lambda mm=m, ss=s, tt=t, pp=p: (self.send_raw_ipc(mm, ss, tt, pp), False)[1])
+            GLib.timeout_add(len(steps) * 400 + 400, self._startup_queries)
+            return False
+        self._startup_queries()
+        return False
 
     def _startup_queries(self):
-        for sub in (0x03, 0x05):
-            self.send_raw_ipc(0x08, sub, 0x02, b"")
-        self.send_raw_ipc(0x07, 0x06, 0x02, b"")
+        self.send_raw_ipc(0x0a, 0x01, 0x02, b"")  # MISC_ME_VERSION
+        self.send_raw_ipc(0x08, 0x03, 0x02, b"")  # NET_SERVING_NETWORK
+        self.send_raw_ipc(0x08, 0x05, 0x02, b"")  # NET_REGIST
+        if self.profile == "s5123":
+            self.send_raw_ipc(0x07, 0x01, 0x02, b"\xff")  # DISP_ICON_INFO
+        else:
+            self.send_raw_ipc(0x07, 0x06, 0x02, b"")      # DISP_RSSI_INFO
         return False
 
     def send_raw_ipc(self, main, sub, ctype, payload=b""):
@@ -360,10 +510,15 @@ class ShannonDaemon:
             return False
         mseq = self.mseq & 0xff
         self.mseq = (self.mseq + 1) & 0xff
+        if self.mseq == 0:
+            self.mseq = 1
         ilen = 7 + len(payload)
-        flen = 4 + ilen
-        hdr = struct.pack("<BBHHBBBB", 0xf8, 0xeb, flen, ilen, mseq, 0x00, main, sub) + bytes([ctype])
-        frame = hdr + bytes(payload)
+        ipc_hdr = struct.pack("<HBBBBB", ilen, mseq, 0x00, main, sub, ctype)
+        if self.framing == "sipc5":
+            flen = 4 + ilen
+            frame = struct.pack("<BBH", 0xf8, 0xeb, flen) + ipc_hdr + bytes(payload)
+        else:
+            frame = ipc_hdr + bytes(payload)
         try:
             w = os.write(self.fd_ipc, frame)
             log.info("IPC TX seq=%02x cmd=%02x/%02x type=%02x len=%d wrote=%d hex=%s",
@@ -378,6 +533,12 @@ class ShannonDaemon:
             return
         total = 6 + len(body)
         rfs_pkt = struct.pack("<IBB", total, cmd, msg_id) + bytes(body)
+        if self.framing == "raw":
+            try:
+                os.write(self.fd_rfs, rfs_pkt)
+            except Exception as e:
+                log.error("RFS TX failed: %s", e)
+            return
         # Fragment into <= 2044-byte SIPC5 frames on channel 0xf5
         off = 0
         while off < len(rfs_pkt):
@@ -444,6 +605,23 @@ class ShannonDaemon:
         elif cmd == 0x04 and len(body) >= 8:  # WRITE_FILE (read-only)
             self._send_rfs(0x04, msg_id, struct.pack("<II", 0, 13))
 
+    def _consume_rfs_payload(self, pay):
+        self.rfs_msg_buf += pay
+        if self.rfs_expected_len == 0 and len(self.rfs_msg_buf) >= 6:
+            self.rfs_expected_len = struct.unpack_from("<I", self.rfs_msg_buf, 0)[0]
+            if self.rfs_expected_len < 6 or self.rfs_expected_len > (2 << 20):
+                log.warning("RFS bad len=%u; resync", self.rfs_expected_len)
+                self.rfs_msg_buf.clear()
+                self.rfs_expected_len = 0
+                return
+        while self.rfs_expected_len and len(self.rfs_msg_buf) >= self.rfs_expected_len:
+            pkt = bytes(self.rfs_msg_buf[:self.rfs_expected_len])
+            del self.rfs_msg_buf[:self.rfs_expected_len]
+            self.rfs_expected_len = 0
+            self._handle_rfs_msg(pkt)
+            if len(self.rfs_msg_buf) >= 6:
+                self.rfs_expected_len = struct.unpack_from("<I", self.rfs_msg_buf, 0)[0]
+
     def _on_rfs_in(self, fd, _cond):
         try:
             chunk = os.read(fd, 65536)
@@ -455,9 +633,12 @@ class ShannonDaemon:
         if not chunk:
             return True
         self.rfs_rx_bytes += len(chunk)
+        if self.framing == "raw":
+            self._consume_rfs_payload(chunk)
+            return True
         self.rfs_sipc_buf += chunk
         while len(self.rfs_sipc_buf) >= 4:
-            cfg, ch, flen = struct.unpack_from("<BBH", self.rfs_sipc_buf, 0)
+            _cfg, ch, flen = struct.unpack_from("<BBH", self.rfs_sipc_buf, 0)
             if flen < 4 or ch != 0xf5:
                 self.rfs_sipc_buf.clear()
                 break
@@ -465,21 +646,7 @@ class ShannonDaemon:
                 break
             pay = bytes(self.rfs_sipc_buf[4:flen])
             del self.rfs_sipc_buf[:flen]
-            self.rfs_msg_buf += pay
-            if self.rfs_expected_len == 0 and len(self.rfs_msg_buf) >= 6:
-                self.rfs_expected_len = struct.unpack_from("<I", self.rfs_msg_buf, 0)[0]
-                if self.rfs_expected_len < 6 or self.rfs_expected_len > (2 << 20):
-                    log.warning("RFS bad len=%u; resync", self.rfs_expected_len)
-                    self.rfs_msg_buf.clear()
-                    self.rfs_expected_len = 0
-                    continue
-            while self.rfs_expected_len and len(self.rfs_msg_buf) >= self.rfs_expected_len:
-                pkt = bytes(self.rfs_msg_buf[:self.rfs_expected_len])
-                del self.rfs_msg_buf[:self.rfs_expected_len]
-                self.rfs_expected_len = 0
-                self._handle_rfs_msg(pkt)
-                if len(self.rfs_msg_buf) >= 6:
-                    self.rfs_expected_len = struct.unpack_from("<I", self.rfs_msg_buf, 0)[0]
+            self._consume_rfs_payload(pay)
         return True
 
     def _emit_props(self, iface, changed):
@@ -489,6 +656,57 @@ class ShannonDaemon:
                 dbus.Dictionary(changed, signature="sv"),
                 dbus.Array([], signature="s"),
             )
+
+    def _apply_net_update(self, plmn, act_val, reg_state, scmd, dom, raw_desc):
+        changed_3gpp = {}
+        changed_modem = {}
+
+        if plmn:
+            op = PLMN_NAMES.get(plmn, plmn)
+            self.tgpp_props["OperatorCode"] = dbus.String(plmn)
+            self.tgpp_props["OperatorName"] = dbus.String(op)
+            self.sim_props["OperatorIdentifier"] = dbus.String(plmn)
+            self.sim_props["OperatorName"] = dbus.String(op)
+            changed_3gpp["OperatorCode"] = self.tgpp_props["OperatorCode"]
+            changed_3gpp["OperatorName"] = self.tgpp_props["OperatorName"]
+        else:
+            op = ""
+
+        if act_val != MM_ACT_UNKNOWN:
+            self.modem_props["AccessTechnologies"] = dbus.UInt32(act_val)
+            changed_modem["AccessTechnologies"] = self.modem_props["AccessTechnologies"]
+
+        if dom in ("cs", "ps", "3gpp") and reg_state is not None:
+            self.reg_domains[dom] = reg_state
+            # Prefer home/roaming if any reported domain (CS, PS, or 3GPP serving net)
+            # is registered so an unregistered sibling domain does not hide registration.
+            states = [v for v in self.reg_domains.values() if v is not None]
+            if MM_MODEM_3GPP_REG_HOME in states:
+                effective = MM_MODEM_3GPP_REG_HOME
+            elif MM_MODEM_3GPP_REG_ROAMING in states:
+                effective = MM_MODEM_3GPP_REG_ROAMING
+            else:
+                effective = MM_MODEM_3GPP_REG_IDLE
+        elif reg_state in (MM_MODEM_3GPP_REG_HOME, MM_MODEM_3GPP_REG_ROAMING):
+            effective = reg_state
+        else:
+            effective = None
+
+        if effective is not None:
+            self.tgpp_props["RegistrationState"] = dbus.UInt32(effective)
+            self.modem_props["State"] = dbus.Int32(
+                MM_MODEM_STATE_REGISTERED if effective in (MM_MODEM_3GPP_REG_HOME, MM_MODEM_3GPP_REG_ROAMING)
+                else MM_MODEM_STATE_ENABLED
+            )
+            changed_3gpp["RegistrationState"] = self.tgpp_props["RegistrationState"]
+            changed_modem["State"] = self.modem_props["State"]
+
+        if changed_3gpp:
+            self._emit_props(IF_3GPP, changed_3gpp)
+        if changed_modem:
+            self._emit_props(IF_MODEM, changed_modem)
+        log.info("NET 08/%02x: plmn=%s (%s) act=%#x reg=%s dom=%s %s",
+                 scmd, plmn or "-", op or "-", act_val, effective, dom or "-", raw_desc)
 
     def _handle_ipc_frame(self, ch, mseq, aseq, mcmd, scmd, ctype, pay):
         if mcmd == 0x05 and scmd in (0x11, 0x13, 0x17):
@@ -507,79 +725,80 @@ class ShannonDaemon:
                 })
                 log.info("SIM detected (cmd=%02x/%02x)", mcmd, scmd)
 
+        elif mcmd == 0x0a and scmd == 0x01:  # MISC_ME_VERSION
+            ver = parse_me_version(pay)
+            if ver:
+                changed = {}
+                if ver["revision"]:
+                    self.modem_props["Revision"] = dbus.String(ver["revision"])
+                    changed["Revision"] = self.modem_props["Revision"]
+                if ver["model"]:
+                    self.modem_props["Model"] = dbus.String(ver["model"])
+                    changed["Model"] = self.modem_props["Model"]
+                if changed:
+                    self._emit_props(IF_MODEM, changed)
+                log.info("ME_VERSION 0a/01: %s", ver)
+
         elif mcmd == 0x08 and scmd in (0x03, 0x05):  # NET_SERVING_NETWORK / NET_REGIST
-            try:
-                raw_json = pay.decode("utf-8", "ignore").rstrip("\x00").strip()
-                if not raw_json:
-                    return
-                j = json.loads(raw_json)
-                if scmd == 0x03:
-                    g = j.get("3gpp", {})
-                    plmn = str(g.get("plmn", "") or "").strip()
-                    act = str(g.get("act", "") or "").lower().strip()
-                    reg = str(g.get("reg_status", "") or "").lower().strip()
-                    dom = "3gpp"
-                else:
-                    plmn = ""
-                    act = str(j.get("act", "") or "").lower().strip()
-                    reg = str(j.get("reg_status", "") or "").lower().strip()
-                    dom = str(j.get("domain", j.get("service_domain", "")) or "")
-
-                op = PLMN_NAMES.get(plmn, plmn) if plmn else ""
-                changed_3gpp = {}
-                changed_modem = {}
-
-                if plmn:
-                    self.tgpp_props["OperatorCode"] = dbus.String(plmn)
-                    self.tgpp_props["OperatorName"] = dbus.String(op)
-                    self.sim_props["OperatorIdentifier"] = dbus.String(plmn)
-                    self.sim_props["OperatorName"] = dbus.String(op)
-                    changed_3gpp["OperatorCode"] = self.tgpp_props["OperatorCode"]
-                    changed_3gpp["OperatorName"] = self.tgpp_props["OperatorName"]
-
-                if act:
-                    if "nr" in act:
-                        act_val = MM_ACT_5GNR
-                    elif "lte" in act:
-                        act_val = MM_ACT_LTE
-                    elif "umts" in act or "hspa" in act or "wcdma" in act:
-                        act_val = MM_ACT_UMTS
-                    elif "edge" in act:
-                        act_val = MM_ACT_EDGE
-                    elif "gprs" in act or "gsm" in act:
-                        act_val = MM_ACT_GPRS
+            if not pay or not pay.strip(b"\x00"):
+                return
+            if pay[:1] == b"{":
+                try:
+                    raw_json = pay.decode("utf-8", "ignore").rstrip("\x00").strip()
+                    if not raw_json:
+                        return
+                    j = json.loads(raw_json)
+                    if scmd == 0x03:
+                        g = j.get("3gpp", {})
+                        plmn = str(g.get("plmn", "") or "").strip()
+                        act_val = text_act_to_mm(g.get("act", ""))
+                        reg = str(g.get("reg_status", "") or "").lower().strip()
+                        dom = "3gpp"
                     else:
-                        act_val = MM_ACT_UNKNOWN
-                    if act_val != MM_ACT_UNKNOWN:
-                        self.modem_props["AccessTechnologies"] = dbus.UInt32(act_val)
-                        changed_modem["AccessTechnologies"] = self.modem_props["AccessTechnologies"]
+                        plmn = ""
+                        act_val = text_act_to_mm(j.get("act", ""))
+                        reg = str(j.get("reg_status", "") or "").lower().strip()
+                        dom = str(j.get("domain", j.get("service_domain", "")) or "").lower().strip()
 
-                if reg in ("sync_done", "home", "home_3gpp", "registered"):
-                    self.tgpp_props["RegistrationState"] = dbus.UInt32(MM_MODEM_3GPP_REG_HOME)
-                    self.modem_props["State"] = dbus.Int32(MM_MODEM_STATE_REGISTERED)
-                    changed_3gpp["RegistrationState"] = self.tgpp_props["RegistrationState"]
-                    changed_modem["State"] = self.modem_props["State"]
-                elif "roam" in reg:
-                    self.tgpp_props["RegistrationState"] = dbus.UInt32(MM_MODEM_3GPP_REG_ROAMING)
-                    self.modem_props["State"] = dbus.Int32(MM_MODEM_STATE_REGISTERED)
-                    changed_3gpp["RegistrationState"] = self.tgpp_props["RegistrationState"]
-                    changed_modem["State"] = self.modem_props["State"]
-                elif reg in ("none", "not_reg", "not_registered", "no_service"):
-                    self.tgpp_props["RegistrationState"] = dbus.UInt32(MM_MODEM_3GPP_REG_IDLE)
-                    self.modem_props["State"] = dbus.Int32(MM_MODEM_STATE_ENABLED)
-                    changed_3gpp["RegistrationState"] = self.tgpp_props["RegistrationState"]
-                    changed_modem["State"] = self.modem_props["State"]
+                    if reg in ("sync_done", "home", "home_3gpp", "registered"):
+                        reg_state = MM_MODEM_3GPP_REG_HOME
+                    elif "roam" in reg:
+                        reg_state = MM_MODEM_3GPP_REG_ROAMING
+                    elif reg in ("none", "not_reg", "not_registered", "no_service"):
+                        reg_state = MM_MODEM_3GPP_REG_IDLE
+                    else:
+                        reg_state = None
+                    self._apply_net_update(plmn, act_val, reg_state, scmd, dom, f"raw={raw_json[:220]}")
+                except Exception as e:
+                    log.warning("Failed parsing JSON 08/%02x: %s (%r)", scmd, e, pay[:120])
+            else:
+                # S5123 / libsamsung-ipc binary layout
+                if scmd == 0x03 and len(pay) >= 9:
+                    raw_reg, raw_rat = pay[1], pay[2]
+                    plmn_raw = pay[3:9].decode("ascii", "ignore").rstrip("#\x00")
+                    plmn = plmn_raw if plmn_raw.isdigit() else ""
+                    act_val = binary_rat_to_mm(raw_rat)
+                    dom = "3gpp"
+                elif scmd == 0x05 and len(pay) >= 3:
+                    raw_rat, raw_dom, raw_reg = pay[0], pay[1], pay[2]
+                    plmn = ""
+                    act_val = binary_rat_to_mm(raw_rat)
+                    dom = "cs" if raw_dom == NET_DOMAIN_CS else ("ps" if raw_dom == NET_DOMAIN_PS else "")
+                else:
+                    return
+                reg_map = {
+                    NET_REG_HOME: MM_MODEM_3GPP_REG_HOME,
+                    NET_REG_ROAMING: MM_MODEM_3GPP_REG_ROAMING,
+                    NET_REG_NONE: MM_MODEM_3GPP_REG_IDLE,
+                    NET_REG_SEARCHING: MM_MODEM_3GPP_REG_IDLE,
+                    NET_REG_EMERGENCY: MM_MODEM_3GPP_REG_IDLE,
+                    NET_REG_UNKNOWN: MM_MODEM_3GPP_REG_IDLE,
+                }
+                self._apply_net_update(plmn, act_val, reg_map.get(raw_reg), scmd, dom, f"hex={pay[:16].hex()}")
 
-                if changed_3gpp:
-                    self._emit_props(IF_3GPP, changed_3gpp)
-                if changed_modem:
-                    self._emit_props(IF_MODEM, changed_modem)
-                log.info("NET 08/%02x: plmn=%s (%s) act=%s reg=%s dom=%s raw=%s",
-                         scmd, plmn or "-", op or "-", act or "-", reg or "-", dom or "-", raw_json[:220])
-            except Exception as e:
-                log.warning("Failed parsing 08/%02x: %s (%r)", scmd, e, pay[:120])
-
-        elif mcmd == 0x07 and scmd == 0x06:  # DISP_RSSI_INFO
+        elif mcmd == 0x07 and scmd == 0x06:  # DISP_RSSI_INFO (S5153AP JSON)
+            if not pay or not pay.strip(b"\x00"):
+                return
             try:
                 j = json.loads(pay.decode("utf-8", "ignore").rstrip("\x00"))
                 mag = j.get("lte_rsrp")
@@ -602,6 +821,15 @@ class ShannonDaemon:
                 log.info("SIG 07/06: lte_rsrp=-%s dBm -> %u%%", mag, pct)
             except Exception as e:
                 log.warning("Failed parsing 07/06: %s", e)
+
+        elif mcmd == 0x07 and scmd == 0x01 and len(pay) > DISP_BARS_OFF:  # DISP_ICON_INFO (S5123 binary)
+            bars = min(pay[DISP_BARS_OFF], DISP_BARS_MAX)
+            pct = int(bars * 100 / DISP_BARS_MAX)
+            self.modem_props["SignalQuality"] = dbus.Struct(
+                (dbus.UInt32(pct), dbus.Boolean(True)), signature="ub"
+            )
+            self._emit_props(IF_MODEM, {"SignalQuality": self.modem_props["SignalQuality"]})
+            log.info("SIG 07/01: bars=%u/%u -> %u%%", bars, DISP_BARS_MAX, pct)
 
         elif mcmd == 0x80 and scmd == 0x01:  # IPC_GEN_PHONE_RES
             orig_m, orig_s, orig_t, code = struct.unpack_from("<BBBH", pay, 0) if len(pay) >= 5 else (0, 0, 0, 0)
@@ -628,10 +856,13 @@ class ShannonDaemon:
             log.info("CP PWR: %r", pay[2:].rstrip(b"\x00\r\n"))
 
     def activate_pdp(self, cid, apn):
-        """Enable data mode (0d/07 SET), define context (0d/01 SET), and activate (0d/04 SET)."""
+        """Enable data mode, define context (0d/01 SET), and activate (0d/04 SET)."""
         self.last_pdp_info = {}
-        ok1 = self.send_raw_ipc(0x0d, 0x07, 0x03, b"\x01")
-        ok2 = self.send_raw_ipc(0x0d, 0x01, 0x03, build_pdp_define(cid, apn, apn_type=2, pdp_type=3))
+        if self.profile == "s5123":
+            ok1 = self.send_raw_ipc(0x0d, 0x34, 0x03, b"\x01\x01")
+        else:
+            ok1 = self.send_raw_ipc(0x0d, 0x07, 0x03, b"\x01")
+        ok2 = self.send_raw_ipc(0x0d, 0x01, 0x03, build_pdp_define(cid, apn, apn_type=APN_TYPE_INTERNET, pdp_type=3))
         ok3 = self.send_raw_ipc(0x0d, 0x04, 0x03, build_pdp_set(PDP_ACTIVATE, cid))
         return f"enable={ok1} define={ok2} activate={ok3}"
 
@@ -649,6 +880,20 @@ class ShannonDaemon:
         if not chunk:
             return True
         self.ipc_buf += chunk
+        if self.framing == "raw":
+            while len(self.ipc_buf) >= 7:
+                ilen = struct.unpack_from("<H", self.ipc_buf, 0)[0]
+                if ilen < 7 or ilen > 65535:
+                    self.ipc_buf.clear()
+                    break
+                if len(self.ipc_buf) < ilen:
+                    break
+                body = bytes(self.ipc_buf[:ilen])
+                del self.ipc_buf[:ilen]
+                _ilen, mseq, aseq, mcmd, scmd, ctype = struct.unpack_from("<HBBBBB", body, 0)
+                self._handle_ipc_frame(0xeb, mseq, aseq, mcmd, scmd, ctype, body[7:ilen])
+            return True
+
         while len(self.ipc_buf) >= 4:
             cfg, ch, flen = struct.unpack_from("<BBH", self.ipc_buf, 0)
             if flen < 4 or (cfg & 0xf0) != 0xf0:
@@ -770,11 +1015,53 @@ class SimObj(dbus.service.Object):
         pass
 
 
+def parse_args():
+    p = argparse.ArgumentParser(description="Shannon modem daemon (ModemManager1 D-Bus + RFS)")
+    p.add_argument("--profile", choices=("auto", "s5153ap", "s5123"), default="auto",
+                   help="Modem generation profile (default: auto-detect from Device Tree)")
+    p.add_argument("--model", default="", help="Override ModemManager Model string")
+    p.add_argument("--ipc-dev", default="auto", help="IPC char device (default: auto)")
+    p.add_argument("--rfs-dev", default="auto", help="RFS char device or 'none' (default: auto)")
+    p.add_argument("--framing", choices=("auto", "sipc5", "raw"), default="auto",
+                   help="IPC/RFS framing mode (default: auto from device path)")
+    p.add_argument("--rproc", default="auto", help="remoteproc state path or 'none' (default: auto)")
+    p.add_argument("--nv-path", default=DEFAULT_NV_PATH, help="Private nv_data.bin copy path")
+    p.add_argument("--efs-root", default=DEFAULT_EFS_ROOT, help="Read-only EFS root for RFS FileService")
+    p.add_argument("--nv-size", type=int, default=DEFAULT_NV_SIZE, help="Expected nv_data.bin size in bytes")
+    rg = p.add_mutually_exclusive_group()
+    rg.add_argument("--radio-on", dest="radio_on", action="store_true", default=None,
+                    help="Send explicit S5123 radio-on sequence after port open")
+    rg.add_argument("--no-radio-on", dest="radio_on", action="store_false",
+                    help="Skip explicit radio-on sequence (default for s5153ap)")
+    args = p.parse_args()
+
+    if args.profile == "auto":
+        args.profile = detect_profile()
+    if not args.model:
+        args.model = detect_model(args.profile)
+    if args.ipc_dev == "auto":
+        args.ipc_dev = detect_ipc_dev()
+    if args.rfs_dev == "auto":
+        args.rfs_dev = detect_rfs_dev()
+    elif args.rfs_dev.lower() in ("none", ""):
+        args.rfs_dev = ""
+    if args.framing == "auto":
+        args.framing = detect_framing(args.ipc_dev)
+    if args.rproc == "auto":
+        args.rproc = detect_rproc()
+    elif args.rproc.lower() in ("none", ""):
+        args.rproc = ""
+    if args.radio_on is None:
+        args.radio_on = (args.profile == "s5123")
+    return args
+
+
 def main():
+    cfg = parse_args()
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     bus = dbus.SystemBus()
     _name = dbus.service.BusName(MM_BUS, bus, do_not_queue=True)
-    _daemon = ShannonDaemon(bus)
+    _daemon = ShannonDaemon(bus, cfg)
     log.info("shannon-modemd owning %s on system bus", MM_BUS)
     GLib.MainLoop().run()
 
