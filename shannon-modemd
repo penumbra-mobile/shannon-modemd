@@ -43,6 +43,7 @@ RFS_DEV = "/dev/wwan0mipc0"
 IPC_DEV = "/dev/wwan0at0"
 RPROC_STATE = "/sys/class/remoteproc/remoteproc1/state"
 NV_PATH = "/var/lib/shannon-modemd/nv_data.bin"
+EFS_ROOT = "/var/lib/shannon-modemd/efs_root"
 NV_SIZE = 1 << 20
 NV_SECRET = b"Samsung_Android_RIL"
 
@@ -60,7 +61,11 @@ MM_MODEM_STATE_REGISTERED = 8
 MM_MODEM_LOCK_NONE = 1
 MM_MODEM_3GPP_REG_IDLE = 0
 MM_MODEM_3GPP_REG_HOME = 1
+MM_MODEM_3GPP_REG_ROAMING = 5
 MM_ACT_UNKNOWN = 0
+MM_ACT_GPRS = 1 << 2
+MM_ACT_EDGE = 1 << 3
+MM_ACT_UMTS = 1 << 4
 MM_ACT_LTE = 1 << 14
 MM_ACT_5GNR = 1 << 15
 
@@ -167,10 +172,94 @@ class NvStore:
         return True
 
 
+class FileService:
+    """Read-only EFS file service confined to efs_root (serves FLL.bin etc.)."""
+
+    def __init__(self, efs_root):
+        self.root = os.path.abspath(efs_root)
+        self.handles = {}
+        self.next_fd = 1
+
+    def _resolve(self, path):
+        rel = path.lstrip("/")
+        full = os.path.abspath(os.path.join(self.root, rel))
+        if full != self.root and not full.startswith(self.root + os.sep):
+            return None
+        return full
+
+    @staticmethod
+    def _stat_reply(st):
+        def parts(t):
+            tm = time.localtime(t)
+            return bytes([tm.tm_year & 0xff, tm.tm_mon, tm.tm_mday,
+                          tm.tm_hour, tm.tm_min, tm.tm_sec])
+        typ = 0x1 if os.path.isdir(st.st_mode) else 0x2
+        return (struct.pack("<IHI", 1, typ, st.st_size) + parts(st.st_ctime) +
+                parts(st.st_mtime) + struct.pack("<I", 0))
+
+    def open(self, path):
+        full = self._resolve(path)
+        if full is None:
+            return struct.pack("<ii", -1, 13)
+        try:
+            f = open(full, "rb")
+        except OSError as e:
+            return struct.pack("<ii", -1, e.errno or 2)
+        fd = self.next_fd
+        self.next_fd += 1
+        self.handles[fd] = f
+        return struct.pack("<ii", fd, 0)
+
+    def read(self, fd, length):
+        f = self.handles.get(fd)
+        if f is None:
+            return struct.pack("<ii", 0, 9)
+        try:
+            data = f.read(max(0, min(length, 65536)))
+        except OSError as e:
+            return struct.pack("<ii", 0, e.errno or 5)
+        return struct.pack("<ii", len(data), 0) + data
+
+    def lseek(self, fd, off, whence):
+        f = self.handles.get(fd)
+        if f is None:
+            return struct.pack("<ii", -1, 9)
+        try:
+            return struct.pack("<ii", f.seek(off, whence), 0)
+        except OSError as e:
+            return struct.pack("<ii", -1, e.errno or 5)
+
+    def close(self, fd):
+        f = self.handles.pop(fd, None)
+        if f is None:
+            return struct.pack("<ii", -1, 9)
+        f.close()
+        return struct.pack("<ii", 0, 0)
+
+    def info_path(self, path):
+        full = self._resolve(path)
+        try:
+            if not full:
+                return struct.pack("<IHI", 0, 0, 0) + bytes(12) + struct.pack("<I", 13)
+            return self._stat_reply(os.stat(full))
+        except OSError as e:
+            return struct.pack("<IHI", 0, 0, 0) + bytes(12) + struct.pack("<I", e.errno or 2)
+
+    def info_fd(self, fd):
+        f = self.handles.get(fd)
+        if f is None:
+            return struct.pack("<IHI", 0, 0, 0) + bytes(12) + struct.pack("<I", 9)
+        try:
+            return self._stat_reply(os.fstat(f.fileno()))
+        except OSError as e:
+            return struct.pack("<IHI", 0, 0, 0) + bytes(12) + struct.pack("<I", e.errno or 5)
+
+
 class ShannonDaemon:
     def __init__(self, bus):
         self.bus = bus
         self.nv = NvStore(NV_PATH)
+        self.files = FileService(EFS_ROOT)
         self.fd_ipc = None
         self.fd_rfs = None
         self.ipc_buf = bytearray()
@@ -257,7 +346,14 @@ class ShannonDaemon:
         self.fd_rfs = os.open(RFS_DEV, os.O_RDWR | os.O_NONBLOCK)
         GLib.io_add_watch(self.fd_ipc, GLib.IO_IN, self._on_ipc_in)
         GLib.io_add_watch(self.fd_rfs, GLib.IO_IN, self._on_rfs_in)
+        GLib.timeout_add(500, self._startup_queries)
         log.info("Opened %s and %s (INIT_END sent)", IPC_DEV, RFS_DEV)
+
+    def _startup_queries(self):
+        for sub in (0x03, 0x05):
+            self.send_raw_ipc(0x08, sub, 0x02, b"")
+        self.send_raw_ipc(0x07, 0x06, 0x02, b"")
+        return False
 
     def send_raw_ipc(self, main, sub, ctype, payload=b""):
         if self.fd_ipc is None:
@@ -318,8 +414,35 @@ class ShannonDaemon:
             ok = self.nv.write(off, payload)
             log.info("RFS NV_WRITE(0x%02x) off=0x%x len=%u ok=%s", cmd, off, len(payload), ok)
             self._send_rfs(cmd, msg_id, struct.pack("<BII", 1 if ok else 0, off, len(payload)))
-        elif cmd in (0x03, 0x04, 0x05, 0x06, 0x0a, 0x11, 0x13):
-            log.info("RFS FILE cmd=0x%02x id=%u (not yet mapped): %s", cmd, msg_id, body[:40].hex())
+        elif cmd == 0x11 and len(body) >= 8:  # OPEN_FILE
+            _flags, plen = struct.unpack_from("<II", body, 0)
+            path = body[8:8 + plen].split(b"\x00", 1)[0].decode("utf-8", "ignore")
+            rep = self.files.open(path)
+            fd_out, err = struct.unpack_from("<ii", rep, 0)
+            log.info("RFS OPEN_FILE %r -> fd=%d err=%d", path, fd_out, err)
+            self._send_rfs(0x11, msg_id, rep)
+        elif cmd == 0x03 and len(body) >= 8:  # READ_FILE
+            fd_in, rlen = struct.unpack_from("<ii", body, 0)
+            rep = self.files.read(fd_in, rlen)
+            got, err = struct.unpack_from("<ii", rep, 0)
+            log.info("RFS READ_FILE fd=%d req=%d -> got=%d err=%d", fd_in, rlen, got, err)
+            self._send_rfs(0x03, msg_id, rep)
+        elif cmd == 0x05 and len(body) >= 12:  # LSEEK_FILE
+            fd_in, off, whence = struct.unpack_from("<iii", body, 0)
+            self._send_rfs(0x05, msg_id, self.files.lseek(fd_in, off, whence))
+        elif cmd == 0x06 and len(body) >= 4:  # CLOSE_FILE
+            (fd_in,) = struct.unpack_from("<i", body, 0)
+            self._send_rfs(0x06, msg_id, self.files.close(fd_in))
+        elif cmd == 0x0a and len(body) >= 4:  # GET_FILE_INFO
+            (plen,) = struct.unpack_from("<i", body, 0)
+            path = body[4:4 + plen].split(b"\x00", 1)[0].decode("utf-8", "ignore")
+            log.info("RFS GET_FILE_INFO %r", path)
+            self._send_rfs(0x0a, msg_id, self.files.info_path(path))
+        elif cmd == 0x13 and len(body) >= 4:  # GET_HANDLE_INFO
+            (fd_in,) = struct.unpack_from("<i", body, 0)
+            self._send_rfs(0x13, msg_id, self.files.info_fd(fd_in))
+        elif cmd == 0x04 and len(body) >= 8:  # WRITE_FILE (read-only)
+            self._send_rfs(0x04, msg_id, struct.pack("<II", 0, 13))
 
     def _on_rfs_in(self, fd, _cond):
         try:
@@ -410,17 +533,33 @@ class ShannonDaemon:
                     changed_3gpp["OperatorName"] = self.tgpp_props["OperatorName"]
 
                 if act:
-                    act_val = MM_ACT_LTE if "lte" in act else (MM_ACT_5GNR if "nr" in act else MM_ACT_UNKNOWN)
+                    if "nr" in act:
+                        act_val = MM_ACT_5GNR
+                    elif "lte" in act:
+                        act_val = MM_ACT_LTE
+                    elif "umts" in act or "hspa" in act or "wcdma" in act:
+                        act_val = MM_ACT_UMTS
+                    elif "edge" in act:
+                        act_val = MM_ACT_EDGE
+                    elif "gprs" in act or "gsm" in act:
+                        act_val = MM_ACT_GPRS
+                    else:
+                        act_val = MM_ACT_UNKNOWN
                     if act_val != MM_ACT_UNKNOWN:
                         self.modem_props["AccessTechnologies"] = dbus.UInt32(act_val)
                         changed_modem["AccessTechnologies"] = self.modem_props["AccessTechnologies"]
 
-                if reg in ("sync_done", "home", "registered"):
+                if reg in ("sync_done", "home", "home_3gpp", "registered"):
                     self.tgpp_props["RegistrationState"] = dbus.UInt32(MM_MODEM_3GPP_REG_HOME)
                     self.modem_props["State"] = dbus.Int32(MM_MODEM_STATE_REGISTERED)
                     changed_3gpp["RegistrationState"] = self.tgpp_props["RegistrationState"]
                     changed_modem["State"] = self.modem_props["State"]
-                elif reg in ("none", "not_registered", "no_service"):
+                elif "roam" in reg:
+                    self.tgpp_props["RegistrationState"] = dbus.UInt32(MM_MODEM_3GPP_REG_ROAMING)
+                    self.modem_props["State"] = dbus.Int32(MM_MODEM_STATE_REGISTERED)
+                    changed_3gpp["RegistrationState"] = self.tgpp_props["RegistrationState"]
+                    changed_modem["State"] = self.modem_props["State"]
+                elif reg in ("none", "not_reg", "not_registered", "no_service"):
                     self.tgpp_props["RegistrationState"] = dbus.UInt32(MM_MODEM_3GPP_REG_IDLE)
                     self.modem_props["State"] = dbus.Int32(MM_MODEM_STATE_ENABLED)
                     changed_3gpp["RegistrationState"] = self.tgpp_props["RegistrationState"]
@@ -458,7 +597,16 @@ class ShannonDaemon:
             except Exception as e:
                 log.warning("Failed parsing 07/06: %s", e)
 
-        elif mcmd == 0x0d or mcmd == 0x0a:
+        elif mcmd == 0x80 and scmd == 0x01:  # IPC_GEN_PHONE_RES
+            orig_m, orig_s, orig_t, code = struct.unpack_from("<BBBH", pay, 0) if len(pay) >= 5 else (0, 0, 0, 0)
+            line = f"GEN_PHONE_RES seq={mseq:02x}/{aseq:02x} for={orig_m:02x}/{orig_s:02x} type={orig_t:02x} code=0x{code:04x} raw={pay.hex()}"
+            log.info("IPC %s", line)
+            if orig_m == 0x0d:
+                self.gprs_log.append(line)
+                if len(self.gprs_log) > 30:
+                    self.gprs_log = self.gprs_log[-30:]
+
+        elif mcmd == 0x0d or mcmd == 0x0a or aseq != 0:
             asc = "".join(chr(b) if 32 <= b < 127 else "." for b in pay[:160])
             line = f"cmd={mcmd:02x}/{scmd:02x} type={ctype:02x} seq={mseq:02x}/{aseq:02x} len={len(pay)} hex={pay[:64].hex()} | {asc}"
             log.info("IPC %s", line)
