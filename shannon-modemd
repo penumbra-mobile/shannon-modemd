@@ -50,8 +50,11 @@ MM_CALL_DIR_INCOMING = 1
 MM_CALL_DIR_OUTGOING = 2
 MM_CALL_STATE_UNKNOWN = 0
 MM_CALL_STATE_DIALING = 1
+MM_CALL_STATE_RINGING_OUT = 2
 MM_CALL_STATE_RINGING_IN = 3
 MM_CALL_STATE_ACTIVE = 4
+MM_CALL_STATE_HELD = 5
+MM_CALL_STATE_WAITING = 6
 MM_CALL_STATE_TERMINATED = 7
 
 MM_SMS_STATE_UNKNOWN = 0
@@ -60,6 +63,37 @@ MM_SMS_STATE_RECEIVING = 2
 MM_SMS_STATE_RECEIVED = 3
 MM_SMS_STATE_SENDING = 4
 MM_SMS_STATE_SENT = 5
+MM_SMS_PDU_TYPE_DELIVER = 1
+MM_SMS_PDU_TYPE_SUBMIT = 2
+
+CALL_STATUS_MAP = {
+    1: MM_CALL_STATE_DIALING,
+    2: MM_CALL_STATE_RINGING_OUT,
+    3: MM_CALL_STATE_ACTIVE,
+    4: MM_CALL_STATE_TERMINATED,
+    5: MM_CALL_STATE_RINGING_IN,
+}
+CALL_LIST_STATUS_MAP = {
+    1: MM_CALL_STATE_ACTIVE,
+    2: MM_CALL_STATE_HELD,
+    3: MM_CALL_STATE_DIALING,
+    4: MM_CALL_STATE_RINGING_OUT,
+    5: MM_CALL_STATE_RINGING_IN,
+    6: MM_CALL_STATE_WAITING,
+}
+
+GSM7_BASIC = (
+    "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ\x1bÆæßÉ"
+    " !\"#¤%&'()*+,-./0123456789:;<=>?"
+    "¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§"
+    "¿abcdefghijklmnopqrstuvwxyzäöñüà"
+)
+GSM7_EXT = {
+    0x0a: "\f", 0x14: "^", 0x28: "{", 0x29: "}", 0x2f: "\\",
+    0x3c: "[", 0x3d: "~", 0x3e: "]", 0x40: "|", 0x65: "€",
+}
+GSM7_BASIC_INV = {c: i for i, c in enumerate(GSM7_BASIC)}
+GSM7_EXT_INV = {v: k for k, v in GSM7_EXT.items()}
 
 DEFAULT_NV_PATH = "/var/lib/shannon-modemd/nv_data.bin"
 DEFAULT_EFS_ROOT = "/var/lib/shannon-modemd/efs_root"
@@ -265,6 +299,207 @@ def parse_me_version(pay):
     }
 
 
+def parse_call_list(pay):
+    """Parse binary 0x02/0x06 IPC_CALL_LIST payload into a list of call dicts."""
+    if not pay:
+        return []
+    count = pay[0]
+    off = 1
+    out = []
+    for _ in range(count):
+        if off + 8 > len(pay):
+            break
+        _ctype = pay[off] | (pay[off + 1] << 8)
+        cid = pay[off + 2]
+        direction = pay[off + 3]
+        status = pay[off + 4]
+        mpty = bool(pay[off + 5])
+        num_len = pay[off + 6]
+        ton_npi = pay[off + 7]
+        off += 8
+        if off + num_len > len(pay):
+            break
+        raw_num = pay[off:off + num_len].decode("ascii", "ignore").rstrip("\x00")
+        off += num_len
+        if ton_npi == 0x91 and raw_num and not raw_num.startswith("+"):
+            raw_num = "+" + raw_num
+        out.append({
+            "id": cid,
+            "direction": MM_CALL_DIR_OUTGOING if direction == 1 else MM_CALL_DIR_INCOMING,
+            "state": CALL_LIST_STATUS_MAP.get(status, MM_CALL_STATE_UNKNOWN),
+            "number": raw_num,
+            "multiparty": mpty,
+        })
+    return out
+
+
+def _bcd_swap(data):
+    out = []
+    for b in data:
+        lo, hi = b & 0x0f, (b >> 4) & 0x0f
+        if lo <= 9:
+            out.append(str(lo))
+        if hi <= 9:
+            out.append(str(hi))
+    return "".join(out)
+
+
+def _decode_gsm7(data, num_septets, skip_bits=0):
+    bits = 0
+    for i, b in enumerate(data):
+        bits |= b << (8 * i)
+    bits >>= skip_bits
+    chars = []
+    esc = False
+    for _ in range(num_septets):
+        c = bits & 0x7f
+        bits >>= 7
+        if esc:
+            chars.append(GSM7_EXT.get(c, " "))
+            esc = False
+        elif c == 0x1b:
+            esc = True
+        else:
+            chars.append(GSM7_BASIC[c])
+    return "".join(chars)
+
+
+def _encode_gsm7(text):
+    septets = []
+    for ch in text:
+        if ch in GSM7_BASIC_INV and ch != "\x1b":
+            septets.append(GSM7_BASIC_INV[ch])
+        elif ch in GSM7_EXT_INV:
+            septets.extend((0x1b, GSM7_EXT_INV[ch]))
+        else:
+            return None, 0
+    val = 0
+    for i, s in enumerate(septets):
+        val |= (s & 0x7f) << (7 * i)
+    nbytes = (len(septets) * 7 + 7) // 8
+    return val.to_bytes(nbytes, "little"), len(septets)
+
+
+def _decode_scts(raw):
+    if len(raw) < 7:
+        return ""
+    d = [((b & 0x0f) * 10 + (b >> 4)) for b in raw[:6]]
+    tz_b = raw[6]
+    neg = bool(tz_b & 0x08)
+    tz_q = (tz_b & 0x07) * 10 + (tz_b >> 4)
+    tz_h, tz_m = divmod(tz_q * 15, 60)
+    sign = "-" if neg else "+"
+    return f"20{d[0]:02d}-{d[1]:02d}-{d[2]:02d}T{d[3]:02d}:{d[4]:02d}:{d[5]:02d}{sign}{tz_h:02d}:{tz_m:02d}"
+
+
+def _encode_bcd_addr(number):
+    num = number.strip()
+    ton = 0x91 if num.startswith("+") else 0x81
+    digits = "".join(c for c in num if c.isdigit())
+    nlen = len(digits)
+    if len(digits) % 2:
+        digits += "f"
+    raw = bytearray()
+    for i in range(0, len(digits), 2):
+        lo = int(digits[i], 16)
+        hi = int(digits[i + 1], 16)
+        raw.append((hi << 4) | lo)
+    return bytes([nlen, ton]) + bytes(raw)
+
+
+def _valid_scts(raw):
+    if len(raw) < 7:
+        return False
+    for b in raw[:6]:
+        if (b & 0x0f) > 9 or (b >> 4) > 9:
+            return False
+    _yy, mo, dd, hh, mi, ss = [((b & 0x0f) * 10 + (b >> 4)) for b in raw[:6]]
+    return (1 <= mo <= 12) and (1 <= dd <= 31) and (hh <= 23) and (mi <= 59) and (ss <= 59)
+
+
+def decode_sms_deliver(pay):
+    """Decode a 3GPP TS 23.040 SMS-DELIVER PDU inside a Samsung 0x04/0x02 frame."""
+    for off in range(0, min(7, len(pay))):
+        if off >= len(pay):
+            break
+        sca_len = pay[off]
+        if sca_len != 0 and (sca_len < 2 or sca_len > 12 or (pay[off + 1] & 0x80) == 0):
+            continue
+        if off + 1 + sca_len + 12 > len(pay):
+            continue
+        p = off + 1 + sca_len
+        fo = pay[p]
+        if (fo & 0x03) != 0x00:  # MTI must be 00 (SMS-DELIVER)
+            continue
+        udhi = bool(fo & 0x40)
+        oa_len = pay[p + 1]  # digits (semi-octets)
+        if oa_len == 0 or oa_len > 24:
+            continue
+        oa_type = pay[p + 2]
+        if (oa_type & 0x80) == 0:  # TS 23.040 TON/NPI extension bit must be 1
+            continue
+        oa_bytes = (oa_len + 1) // 2
+        q = p + 3 + oa_bytes
+        if q + 10 > len(pay):
+            continue
+        _pid = pay[q]
+        dcs = pay[q + 1]
+        scts = pay[q + 2:q + 9]
+        if not _valid_scts(scts):
+            continue
+        udl = pay[q + 9]
+        ud = pay[q + 10:]
+        # Validate UD length to avoid false prefix matches
+        alphabet = (dcs >> 2) & 0x03
+        if dcs == 0x00 or alphabet == 0:
+            need = (udl * 7 + 7) // 8
+        else:
+            need = udl
+        if len(ud) < need:
+            continue
+        if (oa_type & 0x70) == 0x50:  # GSM-7 alphanumeric sender
+            num = _decode_gsm7(pay[p + 3:p + 3 + oa_bytes], (oa_len * 4) // 7)
+        else:
+            num = _bcd_swap(pay[p + 3:p + 3 + oa_bytes])
+            if oa_type == 0x91 and num:
+                num = "+" + num
+        smsc = _bcd_swap(pay[off + 2:off + 1 + sca_len]) if sca_len > 1 else ""
+        if sca_len > 1 and pay[off + 1] == 0x91 and smsc:
+            smsc = "+" + smsc
+        udh_len = 0
+        if udhi and ud:
+            udh_len = 1 + ud[0]
+        if dcs == 0x00 or alphabet == 0:
+            skip_septets = (udh_len * 8 + 6) // 7 if udh_len else 0
+            skip_bits = (skip_septets * 7) - (udh_len * 8) if udh_len else 0
+            text = _decode_gsm7(ud[udh_len:], max(0, udl - skip_septets), skip_bits)
+        elif alphabet == 2:  # UCS-2 (UTF-16BE)
+            text = ud[udh_len:udl].decode("utf-16-be", "replace")
+        else:
+            text = ud[udh_len:udl].decode("latin-1", "replace")
+        return {
+            "number": num,
+            "text": text,
+            "timestamp": _decode_scts(scts),
+            "smsc": smsc,
+            "offset": off,
+        }
+    return None
+
+
+def encode_sms_submit(number, text):
+    """Encode a 3GPP TS 23.040 SMS-SUBMIT TPDU (prefixed with 0x00 default SCA len)."""
+    da = _encode_bcd_addr(number)
+    ud, udl = _encode_gsm7(text)
+    if ud is not None:
+        dcs = 0x00
+    else:
+        dcs = 0x08
+        ud = text.encode("utf-16-be")
+        udl = len(ud)
+    return bytes([0x00, 0x11, 0x00]) + da + bytes([0x00, dcs, 0xaa, udl]) + ud
+
+
 class NvStore:
     def __init__(self, path, nv_size=DEFAULT_NV_SIZE):
         self.path = path
@@ -406,8 +641,10 @@ class ShannonDaemon:
         self.rfs_cmd_count = 0
         self.reg_domains = {"cs": None, "ps": None, "3gpp": None}
         self.calls = {}
+        self.calls_by_id = {}
         self.next_call_id = 0
         self.sms_msgs = {}
+        self.pending_sms = []
         self.next_sms_id = 0
 
         ipc_name = os.path.basename(self.ipc_dev)
@@ -545,12 +782,14 @@ class ShannonDaemon:
             })
             log.info("SIM detected (%s)", source)
 
-    def create_call(self, props):
+    def create_call(self, props, call_id=None, direction=MM_CALL_DIR_OUTGOING, state=MM_CALL_STATE_UNKNOWN):
         number = str(props.get("number", ""))
         path = f"/org/freedesktop/ModemManager1/Call/{self.next_call_id}"
         self.next_call_id += 1
-        obj = CallObj(self.bus, self, path, number, MM_CALL_DIR_OUTGOING, MM_CALL_STATE_UNKNOWN)
+        obj = CallObj(self.bus, self, path, number, direction, state, call_id=call_id)
         self.calls[path] = obj
+        if call_id is not None:
+            self.calls_by_id[call_id] = obj
         self._sync_calls_prop()
         self.modem_obj.CallAdded(dbus.ObjectPath(path))
         return path
@@ -558,29 +797,48 @@ class ShannonDaemon:
     def delete_call(self, path):
         obj = self.calls.pop(path, None)
         if obj is not None:
+            if obj.call_id is not None and self.calls_by_id.get(obj.call_id) is obj:
+                self.calls_by_id.pop(obj.call_id, None)
             obj.remove_from_connection()
             self._sync_calls_prop()
             self.modem_obj.CallDeleted(dbus.ObjectPath(path))
 
+    def _schedule_call_cleanup(self, path):
+        def _rm():
+            if path in self.calls:
+                self.delete_call(path)
+            return False
+        GLib.timeout_add(2000, _rm)
+
     def hangup_all(self):
-        self.send_raw_ipc(0x02, 0x02, 0x01, b"")  # CALL_RELEASE
+        self.send_raw_ipc(0x02, 0x03, 0x01, b"")  # IPC_CALL_RELEASE
         for obj in list(self.calls.values()):
             obj.set_state(MM_CALL_STATE_TERMINATED, 1)
+            self._schedule_call_cleanup(obj.path)
 
     def _sync_calls_prop(self):
         self.voice_props["Calls"] = dbus.Array([dbus.ObjectPath(p) for p in self.calls], signature="o")
         self._emit_props(IF_VOICE, {"Calls": self.voice_props["Calls"]})
 
-    def create_sms(self, props):
+    def create_sms(self, props, state=MM_SMS_STATE_STORED, pdu_type=MM_SMS_PDU_TYPE_SUBMIT,
+                   timestamp="", smsc="", received=False):
         number = str(props.get("number", ""))
         text = str(props.get("text", ""))
         path = f"/org/freedesktop/ModemManager1/SMS/{self.next_sms_id}"
         self.next_sms_id += 1
-        obj = SmsObj(self.bus, self, path, number, text, MM_SMS_STATE_STORED)
+        obj = SmsObj(self.bus, self, path, number, text, state,
+                     pdu_type=pdu_type, timestamp=timestamp, smsc=smsc)
         self.sms_msgs[path] = obj
         self._sync_sms_prop()
-        self.modem_obj.Added(dbus.ObjectPath(path), dbus.Boolean(False))
+        self.modem_obj.Added(dbus.ObjectPath(path), dbus.Boolean(received))
         return path
+
+    def _mark_pending_sms_sent(self):
+        if not self.pending_sms:
+            return
+        obj = self.pending_sms.pop(0)
+        if obj.path in self.sms_msgs:
+            obj.set_state(MM_SMS_STATE_SENT)
 
     def delete_sms(self, path):
         obj = self.sms_msgs.pop(path, None)
@@ -821,6 +1079,36 @@ class ShannonDaemon:
                          pay.decode("utf-8", "ignore").rstrip("\x00")[:220])
             else:
                 log.info("CALL 02/%02x type=%02x len=%d hex=%s", scmd, ctype, len(pay), pay[:32].hex())
+            if scmd == 0x02 and len(pay) >= 2:  # IPC_CALL_INCOMING
+                cid = pay[1]
+                if cid not in self.calls_by_id:
+                    self.create_call({"number": ""}, call_id=cid,
+                                     direction=MM_CALL_DIR_INCOMING,
+                                     state=MM_CALL_STATE_RINGING_IN)
+                self.send_raw_ipc(0x02, 0x06, 0x02, b"")  # fetch caller ID
+            elif scmd == 0x05 and len(pay) >= 4:  # IPC_CALL_STATUS
+                cid = pay[1]
+                mapped = CALL_STATUS_MAP.get(pay[3])
+                obj = self.calls_by_id.get(cid)
+                if obj is None and mapped is not None and mapped != MM_CALL_STATE_TERMINATED:
+                    path = self.create_call({"number": ""}, call_id=cid,
+                                            direction=MM_CALL_DIR_INCOMING if mapped == MM_CALL_STATE_RINGING_IN else MM_CALL_DIR_OUTGOING,
+                                            state=mapped)
+                    obj = self.calls.get(path)
+                elif obj is not None and mapped is not None:
+                    obj.set_state(mapped, 1 if mapped == MM_CALL_STATE_TERMINATED else 0)
+                    if mapped == MM_CALL_STATE_TERMINATED:
+                        self.calls_by_id.pop(cid, None)
+                        self._schedule_call_cleanup(obj.path)
+            elif scmd == 0x06 and len(pay) >= 1:  # IPC_CALL_LIST
+                for entry in parse_call_list(pay):
+                    cid = entry["id"]
+                    obj = self.calls_by_id.get(cid)
+                    if obj is None:
+                        self.create_call({"number": entry["number"]}, call_id=cid,
+                                         direction=entry["direction"], state=entry["state"])
+                    else:
+                        obj.update_info(number=entry["number"], state=entry["state"])
 
         elif mcmd == 0x04:  # SMS_* (incoming / ack / status)
             if pay and pay[:1] == b"{":
@@ -828,6 +1116,24 @@ class ShannonDaemon:
                          pay.decode("utf-8", "ignore").rstrip("\x00")[:220])
             else:
                 log.info("SMS 04/%02x type=%02x len=%d", scmd, ctype, len(pay))
+            if scmd == 0x02:  # IPC_SMS_INCOMING_MSG
+                dec = decode_sms_deliver(pay)
+                if dec:
+                    log.info("SMS 04/02 decoded=True off=%d text_len=%d", dec["offset"], len(dec["text"]))
+                    self.create_sms(
+                        {"number": dec["number"], "text": dec["text"]},
+                        state=MM_SMS_STATE_RECEIVED,
+                        pdu_type=MM_SMS_PDU_TYPE_DELIVER,
+                        timestamp=dec["timestamp"],
+                        smsc=dec["smsc"],
+                        received=True,
+                    )
+                else:
+                    log.warning("SMS 04/02 decoded=False len=%d head=%s", len(pay), pay[:6].hex())
+                tpid = pay[0] if pay else 0
+                self.send_raw_ipc(0x04, 0x03, 0x01, bytes([0x01, 0x00, 0x00, tpid, 0x00]))  # DELIVER_REPORT
+            elif scmd == 0x04:  # IPC_SMS_SEND_MSG ack / report
+                self._mark_pending_sms_sent()
 
         elif mcmd == 0x0a and scmd == 0x01:  # MISC_ME_VERSION
             ver = parse_me_version(pay)
@@ -943,6 +1249,8 @@ class ShannonDaemon:
                 self.gprs_log.append(line)
                 if len(self.gprs_log) > 30:
                     self.gprs_log = self.gprs_log[-30:]
+            elif orig_m == 0x04 and orig_s == 0x01 and code == 0x8000:
+                self._mark_pending_sms_sent()
 
         elif mcmd == 0x0d or mcmd == 0x0a or aseq != 0:
             asc = "".join(chr(b) if 32 <= b < 127 else "." for b in pay[:160])
@@ -1138,9 +1446,11 @@ class ModemObj(dbus.service.Object):
 
 
 class CallObj(dbus.service.Object):
-    def __init__(self, bus, daemon, path, number, direction, state):
+    def __init__(self, bus, daemon, path, number, direction, state, call_id=None):
         super().__init__(bus, path)
         self.d = daemon
+        self.path = path
+        self.call_id = call_id
         self.props = {
             "State": dbus.Int32(state),
             "StateReason": dbus.Int32(0),
@@ -1162,20 +1472,36 @@ class CallObj(dbus.service.Object):
             dbus.Array([], signature="s"),
         )
 
+    def update_info(self, number=None, state=None):
+        changed = {}
+        if number and number != str(self.props["Number"]):
+            self.props["Number"] = dbus.String(number)
+            changed["Number"] = self.props["Number"]
+        if state is not None and state != int(self.props["State"]):
+            self.set_state(state, 0)
+        if changed:
+            self.PropertiesChanged(IF_CALL, dbus.Dictionary(changed, signature="sv"), dbus.Array([], signature="s"))
+
     @dbus.service.method(IF_CALL, in_signature="", out_signature="")
     def Start(self):
-        log.info("Call.Start requested (CP dial framing pending)")
+        number = str(self.props["Number"]).strip()
+        prefix = 0x21 if number.startswith("+") else 0x00
+        digits = number.encode("ascii", "ignore")[:86]
+        pay = bytes([0x01, 0x00, len(digits), prefix]) + digits.ljust(86, b"\x00")
+        self.d.send_raw_ipc(0x02, 0x01, 0x01, pay)  # IPC_CALL_OUTGOING
         self.set_state(MM_CALL_STATE_DIALING, 0)
+        GLib.timeout_add(1000, lambda: (self.d.send_raw_ipc(0x02, 0x06, 0x02, b""), False)[1])
 
     @dbus.service.method(IF_CALL, in_signature="", out_signature="")
     def Accept(self):
-        self.d.send_raw_ipc(0x02, 0x03, 0x01, b"")  # CALL_ANSWER
+        self.d.send_raw_ipc(0x02, 0x04, 0x01, b"")  # IPC_CALL_ANSWER
         self.set_state(MM_CALL_STATE_ACTIVE, 0)
 
     @dbus.service.method(IF_CALL, in_signature="", out_signature="")
     def Hangup(self):
-        self.d.send_raw_ipc(0x02, 0x02, 0x01, b"")  # CALL_RELEASE
+        self.d.send_raw_ipc(0x02, 0x03, 0x01, b"")  # IPC_CALL_RELEASE
         self.set_state(MM_CALL_STATE_TERMINATED, 1)
+        self.d._schedule_call_cleanup(self.path)
 
     @dbus.service.signal(IF_CALL, signature="iiu")
     def StateChanged(self, old, new, reason):
@@ -1195,28 +1521,36 @@ class CallObj(dbus.service.Object):
 
 
 class SmsObj(dbus.service.Object):
-    def __init__(self, bus, daemon, path, number, text, state):
+    def __init__(self, bus, daemon, path, number, text, state,
+                 pdu_type=MM_SMS_PDU_TYPE_SUBMIT, timestamp="", smsc=""):
         super().__init__(bus, path)
         self.d = daemon
+        self.path = path
         self.props = {
             "State": dbus.UInt32(state),
-            "PduType": dbus.UInt32(1),
+            "PduType": dbus.UInt32(pdu_type),
             "Number": dbus.String(number),
             "Text": dbus.String(text),
             "Data": dbus.Array([], signature="y"),
-            "SMSC": dbus.String(""),
-            "Timestamp": dbus.String(""),
+            "SMSC": dbus.String(smsc),
+            "Timestamp": dbus.String(timestamp),
         }
 
-    @dbus.service.method(IF_SMS, in_signature="", out_signature="")
-    def Send(self):
-        log.info("Sms.Send requested (CP SMS PDU TX pending)")
-        self.props["State"] = dbus.UInt32(MM_SMS_STATE_SENDING)
+    def set_state(self, state):
+        self.props["State"] = dbus.UInt32(state)
         self.PropertiesChanged(
             IF_SMS,
             dbus.Dictionary({"State": self.props["State"]}, signature="sv"),
             dbus.Array([], signature="s"),
         )
+
+    @dbus.service.method(IF_SMS, in_signature="", out_signature="")
+    def Send(self):
+        tpdu = encode_sms_submit(str(self.props["Number"]), str(self.props["Text"]))
+        pay = bytes([0x01, 0x01, len(tpdu)]) + tpdu
+        self.d.pending_sms.append(self)
+        self.d.send_raw_ipc(0x04, 0x01, 0x01, pay)  # IPC_SMS_SEND_MSG
+        self.set_state(MM_SMS_STATE_SENDING)
 
     @dbus.service.method(IF_PROPS, in_signature="ss", out_signature="v")
     def Get(self, _iface, prop):
