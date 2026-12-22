@@ -300,7 +300,11 @@ def parse_me_version(pay):
 
 
 def parse_call_list(pay):
-    """Parse binary 0x02/0x06 IPC_CALL_LIST payload into a list of call dicts."""
+    """Parse binary 0x02/0x06 IPC_CALL_LIST payload into a list of call dicts.
+
+    Live S5153AP layout (19 bytes for 10-digit number):
+      [count][type][id][line][dir][status][mpty][num_len][prefix][ascii digits...]
+    """
     if not pay:
         return []
     count = pay[0]
@@ -309,19 +313,20 @@ def parse_call_list(pay):
     for _ in range(count):
         if off + 8 > len(pay):
             break
-        _ctype = pay[off] | (pay[off + 1] << 8)
-        cid = pay[off + 2]
+        _ctype = pay[off]
+        cid = pay[off + 1]
+        _line = pay[off + 2]
         direction = pay[off + 3]
         status = pay[off + 4]
         mpty = bool(pay[off + 5])
         num_len = pay[off + 6]
-        ton_npi = pay[off + 7]
+        prefix = pay[off + 7]
         off += 8
         if off + num_len > len(pay):
             break
         raw_num = pay[off:off + num_len].decode("ascii", "ignore").rstrip("\x00")
         off += num_len
-        if ton_npi == 0x91 and raw_num and not raw_num.startswith("+"):
+        if prefix == 0x91 and raw_num and not raw_num.startswith("+"):
             raw_num = "+" + raw_num
         out.append({
             "id": cid,
@@ -1131,7 +1136,7 @@ class ShannonDaemon:
                 else:
                     log.warning("SMS 04/02 decoded=False len=%d head=%s", len(pay), pay[:6].hex())
                 tpid = pay[0] if pay else 0
-                self.send_raw_ipc(0x04, 0x03, 0x01, bytes([0x01, 0x00, 0x00, tpid, 0x00]))  # DELIVER_REPORT
+                self.send_raw_ipc(0x04, 0x03, 0x03, bytes([0x01, 0x00, 0x00, tpid, 0x00]))  # DELIVER_REPORT (SET)
             elif scmd == 0x04:  # IPC_SMS_SEND_MSG ack / report
                 self._mark_pending_sms_sent()
 
