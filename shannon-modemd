@@ -5,6 +5,7 @@ Talks to the mainline exynos_shannon WWAN driver over /dev/wwan0at0 (IPC 0xeb)
 and /dev/wwan0mipc0 (RFS 0xf5), using a private copy of nv_data.bin.
 """
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -75,6 +76,66 @@ def rsrp_to_pct(mag):
     return int((dbm + 120) * 100 / 50)
 
 
+# Shannon IPC 4.1 PDP/GPRS binary layouts (reference: PhialsBasement/s21-modem ril4.py)
+PDP_DEFINE_LEN = 142
+PDP_SET_LEN = 241
+PDP_PDPTYPE_OFF = 126
+PDP_DEACTIVATE = 0
+PDP_ACTIVATE = 1
+
+
+def build_pdp_define(cid, apn, apn_type=1, pdp_type=3):
+    p = bytearray(PDP_DEFINE_LEN)
+    p[0] = 0x01
+    p[1] = cid & 0xff
+    p[2] = apn_type & 0xff
+    apn_b = apn.encode("ascii", "ignore")[:120]
+    p[3:3 + len(apn_b)] = apn_b
+    p[PDP_PDPTYPE_OFF] = pdp_type & 0xff  # 3 = IPv4v6
+    return bytes(p)
+
+
+def build_pdp_set(action, cid):
+    p = bytearray(PDP_SET_LEN)
+    p[0] = action & 0xff
+    p[1] = cid & 0xff
+    return bytes(p)
+
+
+def _ip4(buf, off):
+    a = buf[off:off + 4]
+    return str(ipaddress.IPv4Address(a)) if len(a) == 4 and any(a) else None
+
+
+def _ip6(buf, off):
+    a = buf[off:off + 16]
+    return str(ipaddress.IPv6Address(a)) if len(a) == 16 and any(a) else None
+
+
+def parse_pdp_ip_config(pay):
+    """Parse 0x0d/0x09 payload (both S5153AP JSON and IPC 4.1 binary formats)."""
+    if pay and pay[:1] == b"{":
+        try:
+            j = json.loads(pay.decode("utf-8", "ignore").rstrip("\x00"))
+            return {"format": "json", "raw": j}
+        except Exception:
+            pass
+    # Binary offsets in s21-modem ril4.py are relative to IPC4.1 frame start (header is 7 bytes).
+    # payload = frame[7:], so subtract 7 from frame offsets.
+    if len(pay) >= 131:
+        return {
+            "format": "binary",
+            "cid": pay[0],
+            "v4": _ip4(pay, 10 - 7),
+            "dns4": [d for d in (_ip4(pay, 14 - 7), _ip4(pay, 18 - 7)) if d],
+            "pcscf4": [p for p in (_ip4(pay, 30 - 7), _ip4(pay, 34 - 7)) if p],
+            "v6": _ip6(pay, 42 - 7),
+            "pcscf6": [p for p in (_ip6(pay, 58 - 7), _ip6(pay, 74 - 7)) if p],
+            "dns6": [d for d in (_ip6(pay, 106 - 7), _ip6(pay, 122 - 7)) if d],
+        }
+    return {"format": "raw", "hex": pay.hex()}
+
+
 class NvStore:
     def __init__(self, path):
         self.path = path
@@ -118,6 +179,7 @@ class ShannonDaemon:
         self.rfs_expected_len = 0
         self.mseq = 1
         self.gprs_log = []
+        self.last_pdp_info = {}
         self.rfs_rx_bytes = 0
         self.rfs_cmd_count = 0
 
@@ -322,37 +384,55 @@ class ShannonDaemon:
                 })
                 log.info("SIM detected (cmd=%02x/%02x)", mcmd, scmd)
 
-        elif mcmd == 0x08 and scmd == 0x03:  # NET_SERVING_NETWORK
+        elif mcmd == 0x08 and scmd in (0x03, 0x05):  # NET_SERVING_NETWORK / NET_REGIST
             try:
                 j = json.loads(pay.decode("utf-8", "ignore").rstrip("\x00"))
-                g = j.get("3gpp", {})
-                plmn = str(g.get("plmn", ""))
-                act = str(g.get("act", "")).lower()
-                reg = str(g.get("reg_status", "")).lower()
-                op = PLMN_NAMES.get(plmn, plmn)
-                act_val = MM_ACT_LTE if "lte" in act else (MM_ACT_5GNR if "nr" in act else MM_ACT_UNKNOWN)
-                reg_val = MM_MODEM_3GPP_REG_HOME if reg in ("sync_done", "home", "registered") else MM_MODEM_3GPP_REG_IDLE
-                st_val = MM_MODEM_STATE_REGISTERED if reg_val == MM_MODEM_3GPP_REG_HOME else MM_MODEM_STATE_ENABLED
+                if scmd == 0x03:
+                    g = j.get("3gpp", {})
+                    plmn = str(g.get("plmn", "") or "").strip()
+                    act = str(g.get("act", "") or "").lower().strip()
+                    reg = str(g.get("reg_status", "") or "").lower().strip()
+                else:
+                    plmn = ""
+                    act = str(j.get("act", "") or "").lower().strip()
+                    reg = str(j.get("reg_status", "") or "").lower().strip()
 
-                self.tgpp_props["OperatorCode"] = dbus.String(plmn)
-                self.tgpp_props["OperatorName"] = dbus.String(op)
-                self.tgpp_props["RegistrationState"] = dbus.UInt32(reg_val)
-                self.modem_props["AccessTechnologies"] = dbus.UInt32(act_val)
-                self.modem_props["State"] = dbus.Int32(st_val)
-                self.sim_props["OperatorIdentifier"] = dbus.String(plmn)
-                self.sim_props["OperatorName"] = dbus.String(op)
-                self._emit_props(IF_3GPP, {
-                    "OperatorCode": self.tgpp_props["OperatorCode"],
-                    "OperatorName": self.tgpp_props["OperatorName"],
-                    "RegistrationState": self.tgpp_props["RegistrationState"],
-                })
-                self._emit_props(IF_MODEM, {
-                    "AccessTechnologies": self.modem_props["AccessTechnologies"],
-                    "State": self.modem_props["State"],
-                })
-                log.info("NET 08/03: plmn=%s (%s) act=%s reg=%s", plmn, op, act, reg)
+                op = PLMN_NAMES.get(plmn, plmn) if plmn else ""
+                changed_3gpp = {}
+                changed_modem = {}
+
+                if plmn:
+                    self.tgpp_props["OperatorCode"] = dbus.String(plmn)
+                    self.tgpp_props["OperatorName"] = dbus.String(op)
+                    self.sim_props["OperatorIdentifier"] = dbus.String(plmn)
+                    self.sim_props["OperatorName"] = dbus.String(op)
+                    changed_3gpp["OperatorCode"] = self.tgpp_props["OperatorCode"]
+                    changed_3gpp["OperatorName"] = self.tgpp_props["OperatorName"]
+
+                if act:
+                    act_val = MM_ACT_LTE if "lte" in act else (MM_ACT_5GNR if "nr" in act else MM_ACT_UNKNOWN)
+                    if act_val != MM_ACT_UNKNOWN:
+                        self.modem_props["AccessTechnologies"] = dbus.UInt32(act_val)
+                        changed_modem["AccessTechnologies"] = self.modem_props["AccessTechnologies"]
+
+                if reg in ("sync_done", "home", "registered"):
+                    self.tgpp_props["RegistrationState"] = dbus.UInt32(MM_MODEM_3GPP_REG_HOME)
+                    self.modem_props["State"] = dbus.Int32(MM_MODEM_STATE_REGISTERED)
+                    changed_3gpp["RegistrationState"] = self.tgpp_props["RegistrationState"]
+                    changed_modem["State"] = self.modem_props["State"]
+                elif reg in ("none", "not_registered", "no_service"):
+                    self.tgpp_props["RegistrationState"] = dbus.UInt32(MM_MODEM_3GPP_REG_IDLE)
+                    self.modem_props["State"] = dbus.Int32(MM_MODEM_STATE_ENABLED)
+                    changed_3gpp["RegistrationState"] = self.tgpp_props["RegistrationState"]
+                    changed_modem["State"] = self.modem_props["State"]
+
+                if changed_3gpp:
+                    self._emit_props(IF_3GPP, changed_3gpp)
+                if changed_modem:
+                    self._emit_props(IF_MODEM, changed_modem)
+                log.info("NET 08/%02x: plmn=%s (%s) act=%s reg=%s", scmd, plmn or "-", op or "-", act or "-", reg or "-")
             except Exception as e:
-                log.warning("Failed parsing 08/03: %s (%r)", e, pay[:120])
+                log.warning("Failed parsing 08/%02x: %s (%r)", scmd, e, pay[:120])
 
         elif mcmd == 0x07 and scmd == 0x06:  # DISP_RSSI_INFO
             try:
@@ -383,12 +463,26 @@ class ShannonDaemon:
             line = f"cmd={mcmd:02x}/{scmd:02x} type={ctype:02x} seq={mseq:02x}/{aseq:02x} len={len(pay)} hex={pay[:64].hex()} | {asc}"
             log.info("IPC %s", line)
             if mcmd == 0x0d:
+                if scmd == 0x09:
+                    self.last_pdp_info = parse_pdp_ip_config(pay)
+                    log.info("PDP 0d/09 parsed: %s", self.last_pdp_info)
                 self.gprs_log.append(line)
                 if len(self.gprs_log) > 30:
                     self.gprs_log = self.gprs_log[-30:]
 
         elif mcmd == 0x13 and scmd == 0x05:
             log.info("CP PWR: %r", pay[2:].rstrip(b"\x00\r\n"))
+
+    def activate_pdp(self, cid, apn):
+        """Enable GPRS data (0d/34), define context (0d/01), and activate (0d/04)."""
+        self.last_pdp_info = {}
+        ok1 = self.send_raw_ipc(0x0d, 0x34, 0x01, b"\x01\x01")
+        ok2 = self.send_raw_ipc(0x0d, 0x01, 0x01, build_pdp_define(cid, apn, apn_type=1, pdp_type=3))
+        ok3 = self.send_raw_ipc(0x0d, 0x04, 0x01, build_pdp_set(PDP_ACTIVATE, cid))
+        return f"enable={ok1} define={ok2} activate={ok3}"
+
+    def deactivate_pdp(self, cid):
+        return self.send_raw_ipc(0x0d, 0x04, 0x01, build_pdp_set(PDP_DEACTIVATE, cid))
 
     def _on_ipc_in(self, fd, _cond):
         try:
@@ -490,6 +584,18 @@ class ModemObj(dbus.service.Object):
     @dbus.service.method(IF_DBG, in_signature="", out_signature="as")
     def GetLastGprsFrames(self):
         return dbus.Array([dbus.String(s) for s in self.d.gprs_log], signature="s")
+
+    @dbus.service.method(IF_DBG, in_signature="ys", out_signature="s")
+    def ActivatePdp(self, cid, apn):
+        return dbus.String(self.d.activate_pdp(int(cid), str(apn)))
+
+    @dbus.service.method(IF_DBG, in_signature="y", out_signature="b")
+    def DeactivatePdp(self, cid):
+        return dbus.Boolean(self.d.deactivate_pdp(int(cid)))
+
+    @dbus.service.method(IF_DBG, in_signature="", out_signature="s")
+    def GetPdpInfo(self):
+        return dbus.String(json.dumps(self.d.last_pdp_info))
 
 
 class SimObj(dbus.service.Object):
