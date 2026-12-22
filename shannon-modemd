@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import struct
+import subprocess
 import time
 
 import dbus
@@ -44,6 +45,8 @@ IF_MSG = "org.freedesktop.ModemManager1.Modem.Messaging"
 IF_SMS = "org.freedesktop.ModemManager1.Sms"
 IF_SIGNAL = "org.freedesktop.ModemManager1.Modem.Signal"
 IF_SIM = "org.freedesktop.ModemManager1.Sim"
+IF_SIMPLE = "org.freedesktop.ModemManager1.Modem.Simple"
+IF_BEARER = "org.freedesktop.ModemManager1.Bearer"
 IF_DBG = "org.exynos.ShannonDebug"
 
 MM_CALL_DIR_INCOMING = 1
@@ -111,6 +114,9 @@ PLMN_NAMES = {
 # ModemManager enums
 MM_MODEM_STATE_ENABLED = 6
 MM_MODEM_STATE_REGISTERED = 8
+MM_MODEM_STATE_CONNECTING = 10
+MM_MODEM_STATE_CONNECTED = 11
+MM_BEARER_IP_METHOD_STATIC = 2
 MM_MODEM_LOCK_NONE = 1
 MM_MODEM_3GPP_REG_IDLE = 0
 MM_MODEM_3GPP_REG_HOME = 1
@@ -284,6 +290,34 @@ def parse_pdp_ip_config(pay):
             "dns6": [d for d in (_ip6(pay, 106 - 7), _ip6(pay, 122 - 7)) if d],
         }
     return {"format": "raw", "hex": pay.hex()}
+
+
+def extract_pdp_ip(info):
+    """Normalize parsed 0x0d/0x09 info into {cid, v4, dns4, v6, dns6, mtu}."""
+    if not info:
+        return {}
+    if info.get("format") == "json":
+        raw = info.get("raw") or {}
+        v4i = raw.get("ipv4_info") or {}
+        v6i = raw.get("ipv6_info") or {}
+        return {
+            "cid": int(raw.get("cid", 0) or 0),
+            "v4": v4i.get("addr") or "",
+            "dns4": [d for d in (v4i.get("dns") or []) if d],
+            "v6": v6i.get("addr") or "",
+            "dns6": [d for d in (v6i.get("dns") or []) if d],
+            "mtu": int(raw.get("ipv4_mtu") or 1500),
+        }
+    if info.get("format") == "binary":
+        return {
+            "cid": int(info.get("cid", 0) or 0),
+            "v4": info.get("v4") or "",
+            "dns4": [d for d in (info.get("dns4") or []) if d],
+            "v6": info.get("v6") or "",
+            "dns6": [d for d in (info.get("dns6") or []) if d],
+            "mtu": 1500,
+        }
+    return {}
 
 
 def parse_me_version(pay):
@@ -692,6 +726,13 @@ class ShannonDaemon:
         self.mseq = 1
         self.gprs_log = []
         self.last_pdp_info = {}
+        self.bearers = {}
+        self.next_bearer_id = 0
+        self.active_bearer = None
+        self.pdp_retry_left = 0
+        self.pdp_retry_timer = None
+        self.pdp_dns_owned = False
+        self._saved_resolv = None
         self.rfs_rx_bytes = 0
         self.rfs_cmd_count = 0
         self.reg_domains = {"cs": None, "ps": None, "3gpp": None}
@@ -732,7 +773,9 @@ class ShannonDaemon:
                              dbus.UInt32(2)), signature="su"),
             ], signature="(su)"),
             "OwnNumbers": dbus.Array([], signature="s"),
+            "Bearers": dbus.Array([], signature="o"),
         }
+        self.simple_props = {}
         self.tgpp_props = {
             "Imei": dbus.String(""),
             "RegistrationState": dbus.UInt32(MM_MODEM_3GPP_REG_IDLE),
@@ -968,6 +1011,8 @@ class ShannonDaemon:
                 "UnlockRequired": self.modem_props["UnlockRequired"],
             })
             log.info("SIM detected (%s)", source)
+        if not self.smsc and self._smsp_ctx is None:
+            self._start_smsp_read()
 
     def create_call(self, props, call_id=None, direction=MM_CALL_DIR_OUTGOING, state=MM_CALL_STATE_UNKNOWN):
         number = str(props.get("number", ""))
@@ -1250,10 +1295,13 @@ class ShannonDaemon:
 
         if effective is not None:
             self.tgpp_props["RegistrationState"] = dbus.UInt32(effective)
-            self.modem_props["State"] = dbus.Int32(
-                MM_MODEM_STATE_REGISTERED if effective in (MM_MODEM_3GPP_REG_HOME, MM_MODEM_3GPP_REG_ROAMING)
-                else MM_MODEM_STATE_ENABLED
-            )
+            if effective in (MM_MODEM_3GPP_REG_HOME, MM_MODEM_3GPP_REG_ROAMING):
+                new_state = (MM_MODEM_STATE_CONNECTED
+                             if self.active_bearer and bool(self.active_bearer.props["Connected"])
+                             else MM_MODEM_STATE_REGISTERED)
+            else:
+                new_state = MM_MODEM_STATE_ENABLED
+            self.modem_props["State"] = dbus.Int32(new_state)
             changed_3gpp["RegistrationState"] = self.tgpp_props["RegistrationState"]
             changed_modem["State"] = self.modem_props["State"]
 
@@ -1474,6 +1522,13 @@ class ShannonDaemon:
                 if scmd == 0x09:
                     self.last_pdp_info = parse_pdp_ip_config(pay)
                     log.info("PDP 0d/09 parsed: %s", self.last_pdp_info)
+                    self._on_pdp_ip_config(self.last_pdp_info)
+                elif scmd == 0x10 and pay and pay[:1] == b"{":
+                    try:
+                        st = json.loads(pay.decode("utf-8", "ignore").rstrip("\x00"))
+                        self._on_pdp_call_status(st)
+                    except Exception:
+                        pass
                 self.gprs_log.append(line)
                 if len(self.gprs_log) > 30:
                     self.gprs_log = self.gprs_log[-30:]
@@ -1481,18 +1536,214 @@ class ShannonDaemon:
         elif mcmd == 0x13 and scmd == 0x05:
             log.info("CP PWR: %r", pay[2:].rstrip(b"\x00\r\n"))
 
-    def activate_pdp(self, cid, apn):
+    def _default_cid(self):
+        return 5 if self.profile == "s5153ap" else 1
+
+    def _ifname_for_cid(self, cid):
+        if self.framing == "sipc5":
+            linkid = max(0, int(cid) - 1)
+            return f"wwan0.{linkid}", linkid
+        return "rmnet0", 0
+
+    def _has_other_default_route(self, ifname):
+        try:
+            out = subprocess.check_output(["ip", "route", "show", "default"],
+                                          text=True, stderr=subprocess.DEVNULL)
+            for line in out.splitlines():
+                if f"dev {ifname}" not in line and "wwan0" not in line and "rmnet" not in line:
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _plumb_data_if(self, ifname, linkid, ip_info):
+        v4 = ip_info.get("v4") or ""
+        dns4 = list(ip_info.get("dns4") or [])
+        mtu = int(ip_info.get("mtu") or 1500)
+        if not v4:
+            return
+        try:
+            if self.framing == "sipc5":
+                rc = subprocess.run(["ip", "link", "show", ifname],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+                if rc != 0:
+                    subprocess.run(["ip", "link", "add", ifname, "parentdev", "wwan0",
+                                    "type", "wwan", "linkid", str(linkid)], check=False)
+            subprocess.run(["ip", "addr", "flush", "dev", ifname], check=False)
+            subprocess.run(["ip", "addr", "add", f"{v4}/32", "dev", ifname], check=False)
+            subprocess.run(["ip", "link", "set", ifname, "mtu", str(mtu), "up"], check=False)
+            subprocess.run(["ip", "route", "replace", "default", "dev", ifname, "metric", "700"], check=False)
+            if not self._has_other_default_route(ifname):
+                if not self.pdp_dns_owned:
+                    try:
+                        with open("/etc/resolv.conf", "r") as f:
+                            self._saved_resolv = f.read()
+                    except OSError:
+                        self._saved_resolv = None
+                nameservers = list(dns4)
+                if "1.1.1.1" not in nameservers:
+                    nameservers.append("1.1.1.1")
+                content = "# Generated by shannon-modemd\n" + "".join(
+                    f"nameserver {ns}\n" for ns in nameservers
+                )
+                with open("/etc/resolv.conf", "w") as f:
+                    f.write(content)
+                self.pdp_dns_owned = True
+            log.info("Plumbed %s ip=%s mtu=%d dns=%s", ifname, v4, mtu, dns4)
+        except Exception as e:
+            log.error("Failed to plumb %s: %s", ifname, e)
+
+    def _teardown_data_if(self, ifname):
+        try:
+            subprocess.run(["ip", "route", "del", "default", "dev", ifname],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            subprocess.run(["ip", "addr", "flush", "dev", ifname],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            if self.pdp_dns_owned:
+                try:
+                    with open("/etc/resolv.conf", "w") as f:
+                        f.write(self._saved_resolv or "")
+                except OSError:
+                    pass
+                self.pdp_dns_owned = False
+                self._saved_resolv = None
+            log.info("Tore down %s", ifname)
+        except Exception as e:
+            log.error("Failed to tear down %s: %s", ifname, e)
+
+    def _on_pdp_ip_config(self, info):
+        ip_info = extract_pdp_ip(info)
+        if not ip_info or not ip_info.get("v4"):
+            return
+        b = self.active_bearer
+        cid = ip_info.get("cid") or (b.cid if b else self._default_cid())
+        ifname, linkid = self._ifname_for_cid(cid)
+        if self.pdp_retry_timer is not None:
+            GLib.source_remove(self.pdp_retry_timer)
+            self.pdp_retry_timer = None
+        self._plumb_data_if(ifname, linkid, ip_info)
+        if b is not None:
+            b.cid = cid
+            b.set_ip_config(ifname, ip_info)
+            b.set_connected(True)
+        self.modem_props["State"] = dbus.Int32(MM_MODEM_STATE_CONNECTED)
+        self._emit_props(IF_MODEM, {"State": self.modem_props["State"]})
+
+    def _on_pdp_call_status(self, st):
+        state = st.get("data_call_state")
+        rsn = st.get("data_callstate_rsn")
+        if state == 1:
+            return
+        self.last_pdp_info = {}
+        b = self.active_bearer
+        if b is None:
+            return
+        if state == 3 and rsn == 16 and self.pdp_retry_left > 0:
+            self.pdp_retry_left -= 1
+            log.info("PDP rsn=16; scheduling retry (%d left)", self.pdp_retry_left)
+            if self.pdp_retry_timer is not None:
+                GLib.source_remove(self.pdp_retry_timer)
+            def _retry():
+                self.pdp_retry_timer = None
+                if self.active_bearer is b and not bool(b.props["Connected"]):
+                    self.activate_pdp(b.cid, b.apn, pdp_type=b.pdp_type, allow_roaming=b.allow_roaming)
+                return False
+            self.pdp_retry_timer = GLib.timeout_add(3000, _retry)
+            return
+        if bool(b.props["Connected"]):
+            ifname, _linkid = self._ifname_for_cid(b.cid)
+            self._teardown_data_if(ifname)
+            b.set_connected(False)
+            self.modem_props["State"] = dbus.Int32(MM_MODEM_STATE_REGISTERED)
+            self._emit_props(IF_MODEM, {"State": self.modem_props["State"]})
+
+    def _sync_bearers_prop(self):
+        self.modem_props["Bearers"] = dbus.Array([dbus.ObjectPath(p) for p in self.bearers], signature="o")
+        self._emit_props(IF_MODEM, {"Bearers": self.modem_props["Bearers"]})
+
+    def create_bearer(self, props):
+        apn = str(props.get("apn", "live.vodafone.com"))
+        allow_roaming = bool(props.get("allow-roaming", True))
+        ip_type = int(props.get("ip-type", 1))
+        pdp_type = {1: 2, 2: 5, 3: 6}.get(ip_type, 2)
+        cid = self._default_cid()
+        ifname, _linkid = self._ifname_for_cid(cid)
+        path = f"/org/freedesktop/ModemManager1/Bearer/{self.next_bearer_id}"
+        self.next_bearer_id += 1
+        obj = BearerObj(self.bus, self, path, cid, ifname, apn, pdp_type, allow_roaming, ip_type)
+        self.bearers[path] = obj
+        self._sync_bearers_prop()
+        return obj
+
+    def delete_bearer(self, path):
+        obj = self.bearers.pop(path, None)
+        if obj is not None:
+            if self.active_bearer is obj:
+                self.disconnect_bearer(obj)
+            obj.remove_from_connection()
+            self._sync_bearers_prop()
+
+    def connect_bearer(self, obj):
+        self.active_bearer = obj
+        self.pdp_retry_left = 3
+        self.modem_props["State"] = dbus.Int32(MM_MODEM_STATE_CONNECTING)
+        self._emit_props(IF_MODEM, {"State": self.modem_props["State"]})
+        self.activate_pdp(obj.cid, obj.apn, pdp_type=obj.pdp_type, allow_roaming=obj.allow_roaming)
+
+    def disconnect_bearer(self, obj):
+        if self.pdp_retry_timer is not None:
+            GLib.source_remove(self.pdp_retry_timer)
+            self.pdp_retry_timer = None
+        self.pdp_retry_left = 0
+        self.deactivate_pdp(obj.cid)
+        ifname, _linkid = self._ifname_for_cid(obj.cid)
+        self._teardown_data_if(ifname)
+        obj.set_connected(False)
+        if self.active_bearer is obj:
+            self.active_bearer = None
+        self.modem_props["State"] = dbus.Int32(
+            MM_MODEM_STATE_REGISTERED
+            if int(self.tgpp_props["RegistrationState"]) in (MM_MODEM_3GPP_REG_HOME, MM_MODEM_3GPP_REG_ROAMING)
+            else MM_MODEM_STATE_ENABLED
+        )
+        self._emit_props(IF_MODEM, {"State": self.modem_props["State"]})
+
+    def set_rat_mode(self, mode_select):
+        if self.profile == "s5153ap":
+            pay = json.dumps({"mode_select": int(mode_select)}, separators=(",", ":")).encode("utf-8")
+            return self.send_raw_ipc(0x08, 0x0a, 0x03, pay)
+        return False
+
+    def activate_pdp(self, cid, apn, pdp_type=2, allow_roaming=True):
         """Enable data mode, define context (0d/01 SET), and activate (0d/04 SET)."""
         self.last_pdp_info = {}
         if self.profile == "s5123":
             ok1 = self.send_raw_ipc(0x0d, 0x34, 0x03, b"\x01\x01")
-        else:
-            ok1 = self.send_raw_ipc(0x0d, 0x07, 0x03, b"\x01")
-        ok2 = self.send_raw_ipc(0x0d, 0x01, 0x03, build_pdp_define(cid, apn, apn_type=APN_TYPE_INTERNET, pdp_type=3))
-        ok3 = self.send_raw_ipc(0x0d, 0x04, 0x03, build_pdp_set(PDP_ACTIVATE, cid))
-        return f"enable={ok1} define={ok2} activate={ok3}"
+            ok2 = self.send_raw_ipc(0x0d, 0x01, 0x03, build_pdp_define(cid, apn, apn_type=APN_TYPE_INTERNET, pdp_type=3))
+            ok3 = self.send_raw_ipc(0x0d, 0x04, 0x03, build_pdp_set(PDP_ACTIVATE, cid))
+            return f"enable={ok1} define={ok2} activate={ok3}"
+        ok0 = self.send_raw_ipc(0x08, 0x16, 0x03, b"\x00\x00")
+        ok1 = self.send_raw_ipc(
+            0x0d, 0x1d, 0x03,
+            json.dumps({
+                "mode": 1,
+                "mobile_data_enabled": 1,
+                "roaming_data_enabled": 1 if allow_roaming else 0,
+            }, separators=(",", ":")).encode("utf-8"),
+        )
+        ok2 = self.send_raw_ipc(
+            0x0d, 0x03, 0x03,
+            json.dumps({"state": 1, "reattach_flag": 0, "detach_reason": 0}, separators=(",", ":")).encode("utf-8"),
+        )
+        ok3 = self.send_raw_ipc(
+            0x0d, 0x01, 0x03,
+            json.dumps({"cid": int(cid), "pdp_type": int(pdp_type), "apn": str(apn)}, separators=(",", ":")).encode("utf-8"),
+        )
+        ok4 = self.send_raw_ipc(0x0d, 0x04, 0x03, build_pdp_set(PDP_ACTIVATE, cid))
+        return f"dds={ok0} mode={ok1} attach={ok2} define={ok3} activate={ok4}"
 
     def deactivate_pdp(self, cid):
+        self.last_pdp_info = {}
         return self.send_raw_ipc(0x0d, 0x04, 0x03, build_pdp_set(PDP_DEACTIVATE, cid))
 
     def _on_ipc_in(self, fd, _cond):
@@ -1543,6 +1794,7 @@ class ShannonDaemon:
                 IF_VOICE: dbus.Dictionary(self.voice_props, signature="sv"),
                 IF_MSG: dbus.Dictionary(self.msg_props, signature="sv"),
                 IF_SIGNAL: dbus.Dictionary(self.sig_props, signature="sv"),
+                IF_SIMPLE: dbus.Dictionary(self.simple_props, signature="sv"),
             }, signature="sa{sv}"),
             dbus.ObjectPath(SIM_PATH): dbus.Dictionary({
                 IF_SIM: dbus.Dictionary(self.sim_props, signature="sv"),
@@ -1572,6 +1824,7 @@ class ModemObj(dbus.service.Object):
             IF_VOICE: self.d.voice_props,
             IF_MSG: self.d.msg_props,
             IF_SIGNAL: self.d.sig_props,
+            IF_SIMPLE: self.d.simple_props,
         }.get(iface, {})
 
     @dbus.service.method(IF_PROPS, in_signature="ss", out_signature="v")
@@ -1593,6 +1846,58 @@ class ModemObj(dbus.service.Object):
     @dbus.service.method(IF_MODEM, in_signature="b", out_signature="")
     def Enable(self, _enable):
         pass
+
+    @dbus.service.method(IF_MODEM, in_signature="a{sv}", out_signature="o")
+    def CreateBearer(self, properties):
+        return dbus.ObjectPath(self.d.create_bearer(properties).path)
+
+    @dbus.service.method(IF_MODEM, in_signature="o", out_signature="")
+    def DeleteBearer(self, path):
+        self.d.delete_bearer(str(path))
+
+    @dbus.service.method(IF_MODEM, in_signature="", out_signature="ao")
+    def ListBearers(self):
+        return dbus.Array([dbus.ObjectPath(p) for p in self.d.bearers], signature="o")
+
+    @dbus.service.method(IF_SIMPLE, in_signature="a{sv}", out_signature="o")
+    def Connect(self, properties):
+        apn = str(properties.get("apn", "live.vodafone.com"))
+        obj = None
+        for b in self.d.bearers.values():
+            if b.apn == apn:
+                obj = b
+                break
+        if obj is None:
+            obj = self.d.create_bearer(properties)
+        else:
+            if "allow-roaming" in properties:
+                obj.allow_roaming = bool(properties["allow-roaming"])
+            if "ip-type" in properties:
+                obj.pdp_type = {1: 2, 2: 5, 3: 6}.get(int(properties["ip-type"]), 2)
+        self.d.connect_bearer(obj)
+        return dbus.ObjectPath(obj.path)
+
+    @dbus.service.method(IF_SIMPLE, in_signature="o", out_signature="")
+    def Disconnect(self, bearer_path):
+        p = str(bearer_path)
+        if p == "/" or not p:
+            if self.d.active_bearer is not None:
+                self.d.disconnect_bearer(self.d.active_bearer)
+            return
+        obj = self.d.bearers.get(p)
+        if obj is not None:
+            self.d.disconnect_bearer(obj)
+
+    @dbus.service.method(IF_SIMPLE, in_signature="", out_signature="a{sv}")
+    def GetStatus(self):
+        return dbus.Dictionary({
+            "state": self.d.modem_props["State"],
+            "signal-quality": self.d.modem_props["SignalQuality"],
+            "access-technologies": self.d.modem_props["AccessTechnologies"],
+            "m3gpp-registration-state": self.d.tgpp_props["RegistrationState"],
+            "m3gpp-operator-code": self.d.tgpp_props["OperatorCode"],
+            "m3gpp-operator-name": self.d.tgpp_props["OperatorName"],
+        }, signature="sv")
 
     @dbus.service.method(IF_VOICE, in_signature="", out_signature="ao")
     def ListCalls(self):
@@ -1657,6 +1962,86 @@ class ModemObj(dbus.service.Object):
     @dbus.service.method(IF_DBG, in_signature="", out_signature="s")
     def GetPdpInfo(self):
         return dbus.String(json.dumps(self.d.last_pdp_info))
+
+    @dbus.service.method(IF_DBG, in_signature="u", out_signature="b")
+    def SetRatMode(self, mode_select):
+        return dbus.Boolean(self.d.set_rat_mode(int(mode_select)))
+
+
+class BearerObj(dbus.service.Object):
+    def __init__(self, bus, daemon, path, cid, ifname, apn, pdp_type, allow_roaming, ip_type):
+        super().__init__(bus, path)
+        self.d = daemon
+        self.path = path
+        self.cid = cid
+        self.apn = apn
+        self.pdp_type = pdp_type
+        self.allow_roaming = allow_roaming
+        self.props = {
+            "Interface": dbus.String(ifname),
+            "Connected": dbus.Boolean(False),
+            "Suspended": dbus.Boolean(False),
+            "Multiplexed": dbus.Boolean(False),
+            "Ip4Config": dbus.Dictionary({}, signature="sv"),
+            "Ip6Config": dbus.Dictionary({}, signature="sv"),
+            "Properties": dbus.Dictionary({
+                "apn": dbus.String(apn),
+                "allow-roaming": dbus.Boolean(allow_roaming),
+                "ip-type": dbus.UInt32(ip_type),
+            }, signature="sv"),
+            "Stats": dbus.Dictionary({}, signature="sv"),
+        }
+
+    def set_ip_config(self, ifname, ip_info):
+        v4cfg = {"method": dbus.UInt32(MM_BEARER_IP_METHOD_STATIC)}
+        if ip_info.get("v4"):
+            v4cfg["address"] = dbus.String(ip_info["v4"])
+            v4cfg["prefix"] = dbus.UInt32(32)
+        dns4 = ip_info.get("dns4") or []
+        if len(dns4) >= 1:
+            v4cfg["dns1"] = dbus.String(dns4[0])
+        if len(dns4) >= 2:
+            v4cfg["dns2"] = dbus.String(dns4[1])
+        if ip_info.get("mtu"):
+            v4cfg["mtu"] = dbus.UInt32(ip_info["mtu"])
+        self.props["Interface"] = dbus.String(ifname)
+        self.props["Ip4Config"] = dbus.Dictionary(v4cfg, signature="sv")
+        self.PropertiesChanged(
+            IF_BEARER,
+            dbus.Dictionary({
+                "Interface": self.props["Interface"],
+                "Ip4Config": self.props["Ip4Config"],
+            }, signature="sv"),
+            dbus.Array([], signature="s"),
+        )
+
+    def set_connected(self, connected):
+        self.props["Connected"] = dbus.Boolean(connected)
+        self.PropertiesChanged(
+            IF_BEARER,
+            dbus.Dictionary({"Connected": self.props["Connected"]}, signature="sv"),
+            dbus.Array([], signature="s"),
+        )
+
+    @dbus.service.method(IF_BEARER, in_signature="", out_signature="")
+    def Connect(self):
+        self.d.connect_bearer(self)
+
+    @dbus.service.method(IF_BEARER, in_signature="", out_signature="")
+    def Disconnect(self):
+        self.d.disconnect_bearer(self)
+
+    @dbus.service.method(IF_PROPS, in_signature="ss", out_signature="v")
+    def Get(self, _iface, prop):
+        return self.props[prop]
+
+    @dbus.service.method(IF_PROPS, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, _iface):
+        return dbus.Dictionary(self.props, signature="sv")
+
+    @dbus.service.signal(IF_PROPS, signature="sa{sv}as")
+    def PropertiesChanged(self, iface, changed, invalidated):
+        pass
 
 
 class CallObj(dbus.service.Object):
