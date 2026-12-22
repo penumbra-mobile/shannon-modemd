@@ -509,16 +509,21 @@ class ShannonDaemon:
 
         elif mcmd == 0x08 and scmd in (0x03, 0x05):  # NET_SERVING_NETWORK / NET_REGIST
             try:
-                j = json.loads(pay.decode("utf-8", "ignore").rstrip("\x00"))
+                raw_json = pay.decode("utf-8", "ignore").rstrip("\x00").strip()
+                if not raw_json:
+                    return
+                j = json.loads(raw_json)
                 if scmd == 0x03:
                     g = j.get("3gpp", {})
                     plmn = str(g.get("plmn", "") or "").strip()
                     act = str(g.get("act", "") or "").lower().strip()
                     reg = str(g.get("reg_status", "") or "").lower().strip()
+                    dom = "3gpp"
                 else:
                     plmn = ""
                     act = str(j.get("act", "") or "").lower().strip()
                     reg = str(j.get("reg_status", "") or "").lower().strip()
+                    dom = str(j.get("domain", j.get("service_domain", "")) or "")
 
                 op = PLMN_NAMES.get(plmn, plmn) if plmn else ""
                 changed_3gpp = {}
@@ -569,7 +574,8 @@ class ShannonDaemon:
                     self._emit_props(IF_3GPP, changed_3gpp)
                 if changed_modem:
                     self._emit_props(IF_MODEM, changed_modem)
-                log.info("NET 08/%02x: plmn=%s (%s) act=%s reg=%s", scmd, plmn or "-", op or "-", act or "-", reg or "-")
+                log.info("NET 08/%02x: plmn=%s (%s) act=%s reg=%s dom=%s raw=%s",
+                         scmd, plmn or "-", op or "-", act or "-", reg or "-", dom or "-", raw_json[:220])
             except Exception as e:
                 log.warning("Failed parsing 08/%02x: %s (%r)", scmd, e, pay[:120])
 
@@ -622,15 +628,15 @@ class ShannonDaemon:
             log.info("CP PWR: %r", pay[2:].rstrip(b"\x00\r\n"))
 
     def activate_pdp(self, cid, apn):
-        """Enable GPRS data (0d/34), define context (0d/01), and activate (0d/04)."""
+        """Enable data mode (0d/07 SET), define context (0d/01 SET), and activate (0d/04 SET)."""
         self.last_pdp_info = {}
-        ok1 = self.send_raw_ipc(0x0d, 0x34, 0x01, b"\x01\x01")
-        ok2 = self.send_raw_ipc(0x0d, 0x01, 0x01, build_pdp_define(cid, apn, apn_type=1, pdp_type=3))
-        ok3 = self.send_raw_ipc(0x0d, 0x04, 0x01, build_pdp_set(PDP_ACTIVATE, cid))
+        ok1 = self.send_raw_ipc(0x0d, 0x07, 0x03, b"\x01")
+        ok2 = self.send_raw_ipc(0x0d, 0x01, 0x03, build_pdp_define(cid, apn, apn_type=2, pdp_type=3))
+        ok3 = self.send_raw_ipc(0x0d, 0x04, 0x03, build_pdp_set(PDP_ACTIVATE, cid))
         return f"enable={ok1} define={ok2} activate={ok3}"
 
     def deactivate_pdp(self, cid):
-        return self.send_raw_ipc(0x0d, 0x04, 0x01, build_pdp_set(PDP_DEACTIVATE, cid))
+        return self.send_raw_ipc(0x0d, 0x04, 0x03, build_pdp_set(PDP_DEACTIVATE, cid))
 
     def _on_ipc_in(self, fd, _cond):
         try:
