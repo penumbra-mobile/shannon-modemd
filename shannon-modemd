@@ -39,10 +39,27 @@ IF_PROPS = "org.freedesktop.DBus.Properties"
 IF_MODEM = "org.freedesktop.ModemManager1.Modem"
 IF_3GPP = "org.freedesktop.ModemManager1.Modem.Modem3gpp"
 IF_VOICE = "org.freedesktop.ModemManager1.Modem.Voice"
+IF_CALL = "org.freedesktop.ModemManager1.Call"
 IF_MSG = "org.freedesktop.ModemManager1.Modem.Messaging"
+IF_SMS = "org.freedesktop.ModemManager1.Sms"
 IF_SIGNAL = "org.freedesktop.ModemManager1.Modem.Signal"
 IF_SIM = "org.freedesktop.ModemManager1.Sim"
 IF_DBG = "org.exynos.ShannonDebug"
+
+MM_CALL_DIR_INCOMING = 1
+MM_CALL_DIR_OUTGOING = 2
+MM_CALL_STATE_UNKNOWN = 0
+MM_CALL_STATE_DIALING = 1
+MM_CALL_STATE_RINGING_IN = 3
+MM_CALL_STATE_ACTIVE = 4
+MM_CALL_STATE_TERMINATED = 7
+
+MM_SMS_STATE_UNKNOWN = 0
+MM_SMS_STATE_STORED = 1
+MM_SMS_STATE_RECEIVING = 2
+MM_SMS_STATE_RECEIVED = 3
+MM_SMS_STATE_SENDING = 4
+MM_SMS_STATE_SENT = 5
 
 DEFAULT_NV_PATH = "/var/lib/shannon-modemd/nv_data.bin"
 DEFAULT_EFS_ROOT = "/var/lib/shannon-modemd/efs_root"
@@ -388,6 +405,10 @@ class ShannonDaemon:
         self.rfs_rx_bytes = 0
         self.rfs_cmd_count = 0
         self.reg_domains = {"cs": None, "ps": None, "3gpp": None}
+        self.calls = {}
+        self.next_call_id = 0
+        self.sms_msgs = {}
+        self.next_sms_id = 0
 
         ipc_name = os.path.basename(self.ipc_dev)
         device_path = os.path.dirname(self.rproc_state) if self.rproc_state else self.ipc_dev
@@ -497,13 +518,80 @@ class ShannonDaemon:
 
     def _startup_queries(self):
         self.send_raw_ipc(0x0a, 0x01, 0x02, b"")  # MISC_ME_VERSION
+        self.send_raw_ipc(0x05, 0x06, 0x02, b"\x00\x07\x00\xa4\x00\x0c\x02\x3f\x00\x00")  # SELECT MF (SIM presence)
         self.send_raw_ipc(0x08, 0x03, 0x02, b"")  # NET_SERVING_NETWORK
         self.send_raw_ipc(0x08, 0x05, 0x02, b"")  # NET_REGIST
         if self.profile == "s5123":
             self.send_raw_ipc(0x07, 0x01, 0x02, b"\xff")  # DISP_ICON_INFO
         else:
             self.send_raw_ipc(0x07, 0x06, 0x02, b"")      # DISP_RSSI_INFO
+        self.send_raw_ipc(0x02, 0x05, 0x02, b"")  # CALL_STATUS
+        self.send_raw_ipc(0x02, 0x06, 0x02, b"")  # CALL_LIST
         return False
+
+    def _mark_sim_active(self, source):
+        if not self.sim_props["Active"]:
+            self.sim_props["Active"] = dbus.Boolean(True)
+            self.modem_props["Sim"] = dbus.ObjectPath(SIM_PATH)
+            self.modem_props["UnlockRequired"] = dbus.UInt32(MM_MODEM_LOCK_NONE)
+            self.sim_obj.PropertiesChanged(
+                IF_SIM,
+                dbus.Dictionary({"Active": self.sim_props["Active"]}, signature="sv"),
+                dbus.Array([], signature="s"),
+            )
+            self._emit_props(IF_MODEM, {
+                "Sim": self.modem_props["Sim"],
+                "UnlockRequired": self.modem_props["UnlockRequired"],
+            })
+            log.info("SIM detected (%s)", source)
+
+    def create_call(self, props):
+        number = str(props.get("number", ""))
+        path = f"/org/freedesktop/ModemManager1/Call/{self.next_call_id}"
+        self.next_call_id += 1
+        obj = CallObj(self.bus, self, path, number, MM_CALL_DIR_OUTGOING, MM_CALL_STATE_UNKNOWN)
+        self.calls[path] = obj
+        self._sync_calls_prop()
+        self.modem_obj.CallAdded(dbus.ObjectPath(path))
+        return path
+
+    def delete_call(self, path):
+        obj = self.calls.pop(path, None)
+        if obj is not None:
+            obj.remove_from_connection()
+            self._sync_calls_prop()
+            self.modem_obj.CallDeleted(dbus.ObjectPath(path))
+
+    def hangup_all(self):
+        self.send_raw_ipc(0x02, 0x02, 0x01, b"")  # CALL_RELEASE
+        for obj in list(self.calls.values()):
+            obj.set_state(MM_CALL_STATE_TERMINATED, 1)
+
+    def _sync_calls_prop(self):
+        self.voice_props["Calls"] = dbus.Array([dbus.ObjectPath(p) for p in self.calls], signature="o")
+        self._emit_props(IF_VOICE, {"Calls": self.voice_props["Calls"]})
+
+    def create_sms(self, props):
+        number = str(props.get("number", ""))
+        text = str(props.get("text", ""))
+        path = f"/org/freedesktop/ModemManager1/SMS/{self.next_sms_id}"
+        self.next_sms_id += 1
+        obj = SmsObj(self.bus, self, path, number, text, MM_SMS_STATE_STORED)
+        self.sms_msgs[path] = obj
+        self._sync_sms_prop()
+        self.modem_obj.Added(dbus.ObjectPath(path), dbus.Boolean(False))
+        return path
+
+    def delete_sms(self, path):
+        obj = self.sms_msgs.pop(path, None)
+        if obj is not None:
+            obj.remove_from_connection()
+            self._sync_sms_prop()
+            self.modem_obj.Deleted(dbus.ObjectPath(path))
+
+    def _sync_sms_prop(self):
+        self.msg_props["Messages"] = dbus.Array([dbus.ObjectPath(p) for p in self.sms_msgs], signature="o")
+        self._emit_props(IF_MSG, {"Messages": self.msg_props["Messages"]})
 
     def send_raw_ipc(self, main, sub, ctype, payload=b""):
         if self.fd_ipc is None:
@@ -719,20 +807,27 @@ class ShannonDaemon:
 
     def _handle_ipc_frame(self, ch, mseq, aseq, mcmd, scmd, ctype, pay):
         if mcmd == 0x05 and scmd in (0x11, 0x13, 0x17):
-            if not self.sim_props["Active"]:
-                self.sim_props["Active"] = dbus.Boolean(True)
-                self.modem_props["Sim"] = dbus.ObjectPath(SIM_PATH)
-                self.modem_props["UnlockRequired"] = dbus.UInt32(MM_MODEM_LOCK_NONE)
-                self.sim_obj.PropertiesChanged(
-                    IF_SIM,
-                    dbus.Dictionary({"Active": self.sim_props["Active"]}, signature="sv"),
-                    dbus.Array([], signature="s"),
-                )
-                self._emit_props(IF_MODEM, {
-                    "Sim": self.modem_props["Sim"],
-                    "UnlockRequired": self.modem_props["UnlockRequired"],
-                })
-                log.info("SIM detected (cmd=%02x/%02x)", mcmd, scmd)
+            self._mark_sim_active(f"cmd={mcmd:02x}/{scmd:02x}")
+
+        elif mcmd == 0x05 and scmd == 0x06:  # SEC_GSIM_ACCESS APDU reply
+            if len(pay) >= 2 and pay[-2:] == b"\x90\x00":
+                self._mark_sim_active("05/06 SW=9000")
+            else:
+                log.info("SIM 05/06 reply len=%d sw=%s", len(pay), pay[-2:].hex() if len(pay) >= 2 else "")
+
+        elif mcmd == 0x02:  # CALL_* (incoming / status / list)
+            if pay and pay[:1] == b"{":
+                log.info("CALL 02/%02x type=%02x json=%s", scmd, ctype,
+                         pay.decode("utf-8", "ignore").rstrip("\x00")[:220])
+            else:
+                log.info("CALL 02/%02x type=%02x len=%d hex=%s", scmd, ctype, len(pay), pay[:32].hex())
+
+        elif mcmd == 0x04:  # SMS_* (incoming / ack / status)
+            if pay and pay[:1] == b"{":
+                log.info("SMS 04/%02x type=%02x json=%s", scmd, ctype,
+                         pay.decode("utf-8", "ignore").rstrip("\x00")[:220])
+            else:
+                log.info("SMS 04/%02x type=%02x len=%d", scmd, ctype, len(pay))
 
         elif mcmd == 0x0a and scmd == 0x01:  # MISC_ME_VERSION
             ver = parse_me_version(pay)
@@ -979,11 +1074,47 @@ class ModemObj(dbus.service.Object):
 
     @dbus.service.method(IF_VOICE, in_signature="", out_signature="ao")
     def ListCalls(self):
-        return dbus.Array([], signature="o")
+        return dbus.Array([dbus.ObjectPath(p) for p in self.d.calls], signature="o")
+
+    @dbus.service.method(IF_VOICE, in_signature="a{sv}", out_signature="o")
+    def CreateCall(self, properties):
+        return dbus.ObjectPath(self.d.create_call(properties))
+
+    @dbus.service.method(IF_VOICE, in_signature="o", out_signature="")
+    def DeleteCall(self, path):
+        self.d.delete_call(str(path))
+
+    @dbus.service.method(IF_VOICE, in_signature="", out_signature="")
+    def HangupAll(self):
+        self.d.hangup_all()
+
+    @dbus.service.signal(IF_VOICE, signature="o")
+    def CallAdded(self, path):
+        pass
+
+    @dbus.service.signal(IF_VOICE, signature="o")
+    def CallDeleted(self, path):
+        pass
 
     @dbus.service.method(IF_MSG, in_signature="", out_signature="ao")
     def List(self):
-        return dbus.Array([], signature="o")
+        return dbus.Array([dbus.ObjectPath(p) for p in self.d.sms_msgs], signature="o")
+
+    @dbus.service.method(IF_MSG, in_signature="a{sv}", out_signature="o")
+    def Create(self, properties):
+        return dbus.ObjectPath(self.d.create_sms(properties))
+
+    @dbus.service.method(IF_MSG, in_signature="o", out_signature="")
+    def Delete(self, path):
+        self.d.delete_sms(str(path))
+
+    @dbus.service.signal(IF_MSG, signature="ob")
+    def Added(self, path, received):
+        pass
+
+    @dbus.service.signal(IF_MSG, signature="o")
+    def Deleted(self, path):
+        pass
 
     @dbus.service.method(IF_DBG, in_signature="yyyay", out_signature="b")
     def SendRawIpc(self, main, sub, ctype, payload):
@@ -1004,6 +1135,100 @@ class ModemObj(dbus.service.Object):
     @dbus.service.method(IF_DBG, in_signature="", out_signature="s")
     def GetPdpInfo(self):
         return dbus.String(json.dumps(self.d.last_pdp_info))
+
+
+class CallObj(dbus.service.Object):
+    def __init__(self, bus, daemon, path, number, direction, state):
+        super().__init__(bus, path)
+        self.d = daemon
+        self.props = {
+            "State": dbus.Int32(state),
+            "StateReason": dbus.Int32(0),
+            "Direction": dbus.Int32(direction),
+            "Number": dbus.String(number),
+            "Multiparty": dbus.Boolean(False),
+            "AudioPort": dbus.String(""),
+            "AudioFormat": dbus.Dictionary({}, signature="sv"),
+        }
+
+    def set_state(self, state, reason=0):
+        old = int(self.props["State"])
+        self.props["State"] = dbus.Int32(state)
+        self.props["StateReason"] = dbus.Int32(reason)
+        self.StateChanged(dbus.Int32(old), dbus.Int32(state), dbus.UInt32(reason))
+        self.PropertiesChanged(
+            IF_CALL,
+            dbus.Dictionary({"State": self.props["State"], "StateReason": self.props["StateReason"]}, signature="sv"),
+            dbus.Array([], signature="s"),
+        )
+
+    @dbus.service.method(IF_CALL, in_signature="", out_signature="")
+    def Start(self):
+        log.info("Call.Start requested (CP dial framing pending)")
+        self.set_state(MM_CALL_STATE_DIALING, 0)
+
+    @dbus.service.method(IF_CALL, in_signature="", out_signature="")
+    def Accept(self):
+        self.d.send_raw_ipc(0x02, 0x03, 0x01, b"")  # CALL_ANSWER
+        self.set_state(MM_CALL_STATE_ACTIVE, 0)
+
+    @dbus.service.method(IF_CALL, in_signature="", out_signature="")
+    def Hangup(self):
+        self.d.send_raw_ipc(0x02, 0x02, 0x01, b"")  # CALL_RELEASE
+        self.set_state(MM_CALL_STATE_TERMINATED, 1)
+
+    @dbus.service.signal(IF_CALL, signature="iiu")
+    def StateChanged(self, old, new, reason):
+        pass
+
+    @dbus.service.method(IF_PROPS, in_signature="ss", out_signature="v")
+    def Get(self, _iface, prop):
+        return self.props[prop]
+
+    @dbus.service.method(IF_PROPS, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, _iface):
+        return dbus.Dictionary(self.props, signature="sv")
+
+    @dbus.service.signal(IF_PROPS, signature="sa{sv}as")
+    def PropertiesChanged(self, iface, changed, invalidated):
+        pass
+
+
+class SmsObj(dbus.service.Object):
+    def __init__(self, bus, daemon, path, number, text, state):
+        super().__init__(bus, path)
+        self.d = daemon
+        self.props = {
+            "State": dbus.UInt32(state),
+            "PduType": dbus.UInt32(1),
+            "Number": dbus.String(number),
+            "Text": dbus.String(text),
+            "Data": dbus.Array([], signature="y"),
+            "SMSC": dbus.String(""),
+            "Timestamp": dbus.String(""),
+        }
+
+    @dbus.service.method(IF_SMS, in_signature="", out_signature="")
+    def Send(self):
+        log.info("Sms.Send requested (CP SMS PDU TX pending)")
+        self.props["State"] = dbus.UInt32(MM_SMS_STATE_SENDING)
+        self.PropertiesChanged(
+            IF_SMS,
+            dbus.Dictionary({"State": self.props["State"]}, signature="sv"),
+            dbus.Array([], signature="s"),
+        )
+
+    @dbus.service.method(IF_PROPS, in_signature="ss", out_signature="v")
+    def Get(self, _iface, prop):
+        return self.props[prop]
+
+    @dbus.service.method(IF_PROPS, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, _iface):
+        return dbus.Dictionary(self.props, signature="sv")
+
+    @dbus.service.signal(IF_PROPS, signature="sa{sv}as")
+    def PropertiesChanged(self, iface, changed, invalidated):
+        pass
 
 
 class SimObj(dbus.service.Object):
