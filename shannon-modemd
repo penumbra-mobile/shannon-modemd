@@ -492,8 +492,25 @@ def decode_sms_deliver(pay):
     return None
 
 
-def encode_sms_submit(number, text):
-    """Encode a 3GPP TS 23.040 SMS-SUBMIT TPDU (prefixed with 0x00 default SCA len)."""
+def _encode_smsc_addr(smsc):
+    num = (smsc or "").strip()
+    if not num:
+        return b"\x00"
+    ton = 0x91 if num.startswith("+") else 0x81
+    digits = "".join(c for c in num if c.isdigit())
+    if not digits:
+        return b"\x00"
+    if len(digits) % 2:
+        digits += "f"
+    raw = bytearray()
+    for i in range(0, len(digits), 2):
+        raw.append((int(digits[i + 1], 16) << 4) | int(digits[i], 16))
+    return bytes([1 + len(raw), ton]) + bytes(raw)
+
+
+def encode_sms_submit(number, text, smsc=""):
+    """Encode a 3GPP TS 23.040 SMS-SUBMIT TPDU (prefixed with SCA len byte)."""
+    sca = _encode_smsc_addr(smsc)
     da = _encode_bcd_addr(number)
     ud, udl = _encode_gsm7(text)
     if ud is not None:
@@ -502,7 +519,7 @@ def encode_sms_submit(number, text):
         dcs = 0x08
         ud = text.encode("utf-16-be")
         udl = len(ud)
-    return bytes([0x00, 0x11, 0x00]) + da + bytes([0x00, dcs, 0xaa, udl]) + ud
+    return sca + bytes([0x11, 0x00]) + da + bytes([0x00, dcs, 0xaa, udl]) + ud
 
 
 class NvStore:
@@ -651,6 +668,7 @@ class ShannonDaemon:
         self.sms_msgs = {}
         self.pending_sms = []
         self.next_sms_id = 0
+        self.smsc = ""
 
         ipc_name = os.path.basename(self.ipc_dev)
         device_path = os.path.dirname(self.rproc_state) if self.rproc_state else self.ipc_dev
@@ -1124,7 +1142,10 @@ class ShannonDaemon:
             if scmd == 0x02:  # IPC_SMS_INCOMING_MSG
                 dec = decode_sms_deliver(pay)
                 if dec:
-                    log.info("SMS 04/02 decoded=True off=%d text_len=%d", dec["offset"], len(dec["text"]))
+                    if dec["smsc"]:
+                        self.smsc = dec["smsc"]
+                    log.info("SMS 04/02 decoded=True off=%d text_len=%d head=%s",
+                             dec["offset"], len(dec["text"]), pay[:6].hex())
                     self.create_sms(
                         {"number": dec["number"], "text": dec["text"]},
                         state=MM_SMS_STATE_RECEIVED,
@@ -1136,8 +1157,8 @@ class ShannonDaemon:
                 else:
                     log.warning("SMS 04/02 decoded=False len=%d head=%s", len(pay), pay[:6].hex())
                 tpid = pay[0] if pay else 0
-                self.send_raw_ipc(0x04, 0x03, 0x03, bytes([0x01, 0x00, 0x00, tpid, 0x00]))  # DELIVER_REPORT (SET)
-            elif scmd == 0x04:  # IPC_SMS_SEND_MSG ack / report
+                self.send_raw_ipc(0x04, 0x04, 0x01, bytes([0x01, 0x00, 0x00, tpid, 0x00]))  # IPC_SMS_DELIVER_REPORT (EXEC)
+            elif scmd == 0x01:  # IPC_SMS_SEND_MSG reply
                 self._mark_pending_sms_sent()
 
         elif mcmd == 0x0a and scmd == 0x01:  # MISC_ME_VERSION
@@ -1551,10 +1572,10 @@ class SmsObj(dbus.service.Object):
 
     @dbus.service.method(IF_SMS, in_signature="", out_signature="")
     def Send(self):
-        tpdu = encode_sms_submit(str(self.props["Number"]), str(self.props["Text"]))
-        pay = bytes([0x01, 0x01, len(tpdu)]) + tpdu
+        tpdu = encode_sms_submit(str(self.props["Number"]), str(self.props["Text"]), smsc=self.d.smsc)
+        pay = bytes([0x01, 0x02, 0x00, len(tpdu)]) + tpdu
         self.d.pending_sms.append(self)
-        self.d.send_raw_ipc(0x04, 0x01, 0x01, pay)  # IPC_SMS_SEND_MSG
+        self.d.send_raw_ipc(0x04, 0x01, 0x01, pay)  # IPC_SMS_SEND_MSG (EXEC, 4-byte hdr)
         self.set_state(MM_SMS_STATE_SENDING)
 
     @dbus.service.method(IF_PROPS, in_signature="ss", out_signature="v")
