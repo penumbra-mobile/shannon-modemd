@@ -1332,8 +1332,9 @@ class ShannonDaemon:
                 else:
                     log.warning("SMS 04/02 decoded=False len=%d head=%s", len(pay), pay[:6].hex())
                 tpid = pay[4] if len(pay) >= 6 else (pay[0] if pay else 0)
-                self.send_raw_ipc(0x04, 0x04, 0x01, bytes([0x01, 0x00, 0x00, tpid, 0x00]))  # IPC_SMS_DELIVER_REPORT (EXEC)
+                self.send_raw_ipc(0x04, 0x04, 0x01, bytes([0x02, 0x00, 0x00, tpid, 0x00]))  # IPC_SMS_DELIVER_REPORT (EXEC)
             elif scmd == 0x01:  # IPC_SMS_SEND_MSG reply
+                log.info("SMS 04/01 report hex=%s", pay[:16].hex())
                 self._mark_pending_sms_sent()
 
         elif mcmd == 0x0a and scmd == 0x01:  # MISC_ME_VERSION
@@ -1776,9 +1777,11 @@ class SmsObj(dbus.service.Object):
             (2, bytes([0x02, 0x01, 0x00, len(tpdu_with_sca)]) + tpdu_with_sca),
             (3, bytes([0x01, 0x02, 0x00, len(tpdu_with_sca)]) + tpdu_with_sca),
         ]
-        if self.d.sms_tx_variant is not None:
-            w = self.d.sms_tx_variant
-            all_cands.sort(key=lambda item: 0 if item[0] == w else 1)
+        preferred = self.d.sms_tx_variant
+        if preferred is None and self.d.profile == "s5153ap":
+            preferred = 2
+        if preferred is not None:
+            all_cands.sort(key=lambda item: 0 if item[0] == preferred else 1)
         self._candidates = all_cands
         self._cand_idx = 0
         self._sent_variant = None
